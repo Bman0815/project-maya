@@ -138,3 +138,37 @@ The AR spread is the 0.08 % reference class; the production spread is the answer
 build has at `temperature=0` (six requests, six different answer texts), which is why the production
 number is a median over six and never a single run.
 
+## 5. Prefill: what moves it and what does not
+
+Prefill is the side of this rig that does not improve with more cards, and it is worth writing down
+why, because it is the one place where the MI50 pair/triple looks clearly worse than the cards in the
+upstream list.
+
+**Anchors on this rig (GLM-5.3-Flash, Maya-M, IQ2_S):**
+
+| Workload | Prefill | Source |
+|---|---:|---|
+| 32K prompt | **958 / 955 tokens/s** | d232 aggregate lines (two runs) |
+| chat class, 8,998 tokens | **751 tokens/s** | d232 |
+| 8,218-token prompt, `PREFILL=2048` vs `4096` | 31.05 → **29.46 s** (−5.1 %) | d177 |
+
+**Why extra cards do not help.** A 6,963-token prompt took 30.2 s and decomposed into
+`CUDA0 14,342 ms · CUDA1 15,163 ms · CUDA2 15,118 ms` (hop overhead 2 × 35 ms = 0.2 %). The three stages
+run one after another, so the total is `work / bandwidth of one card` — independent of how many cards
+the layers are spread over. Two cards make 22–23 layers per card slower, three make 15 layers per card
+faster; the sum stays the same. The hops are not the problem (0.2 %).
+
+What does move it:
+
+- **fewer bytes per token** — a lower quant tier, experts loaded less often,
+- **more bandwidth per card** — `mclk` (the power cap is not the lever; the cards were ~100 % busy in
+  decode),
+- **parallelism inside a stage** — several chunks in flight instead of one chunk walking through all
+  three stages. `PREFILL=2048` (equal-length chunks fill the pipeline) is the small version of this and
+  bought 5.1 % on an 8.2k prompt.
+
+**External reference (not measured here, cited):** the upstream list carries a Maya-M row on
+2× RTX A6000 48 GB at 131K-token prompts with **1629 tokens/s prefill and 50.9 tokens/s decode**
+(v1.1.20, contributor #371). This fork reaches 958 tokens/s prefill at 32K — prefill is roughly 60 % of
+that row, decode is at parity, with the caveat that the decode figure here is measured on a short
+prompt and the 131K decode measurement is still open (A579).
