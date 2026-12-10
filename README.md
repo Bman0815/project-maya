@@ -19,6 +19,19 @@ cores, without FP8/FP4, and without peer-to-peer. On three of them, serving **GL
 | expert split (TP3, all 45 layers on every card) | none | 20.86 | 47.9 |
 | expert split (TP3, all 45 layers on every card) | DFlash2 | 31.47 | 31.8 |
 
+### Maya as it was, and this fork now — same three cards
+
+| | ms/token | tokens/s |
+|---|---:|---:|
+| first measurement on three cards (29 Nov 2026, before the decode work) | 34.92 | **28.6** |
+| the same build with the MTP drafter of that time | 27.00 | **37.0** |
+| this fork today: layer split 15/15/15 + DFlash2 | **19.72** | **50.7** |
+
+All three rows are the same three-stage split on the same three cards; what changed between them is
+the engine, not the hardware. The legend for every row: **prose prompt, 200-token answer,
+`temperature=0`**, four runs discarded, the figure taken from the engine's own timing — not from a
+stopwatch around the HTTP request.
+
 The first measurement in this fork's archive was **11.27 tokens/s** (16 November 2026, two cards,
 48 GB host RAM, model over NVMe, no drafter); the current one is **50.7 tokens/s** (10 December 2026).
 The archive behind it is 338 recorded levers from three and a half weeks of work — adopted and
