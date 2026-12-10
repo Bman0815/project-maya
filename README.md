@@ -1,3 +1,63 @@
+> **This fork is the AMD Instinct MI50 (gfx906) branch of Maya.** Everything below is the upstream
+> README, unchanged. What this fork adds is measured: **50.7 tokens/s** on 3x MI50 32 GB with a
+> DFlash2 drafter (19.72 ms/token), against **31.8 ms/token** on the same layout without it.
+> The engine changes live in the branch [`gfx906-v1.1.83`](/Bman0815/project-maya/tree/gfx906-v1.1.83) (14 files, +2919/-186);
+> the numbers, including everything that was measured and **rejected**, are in
+> [`docs/GFX906-SETTINGS.md`](docs/GFX906-SETTINGS.md); `./start-maya.sh` starts with the measured
+> optimum (every value carries its number in a comment).
+
+<details>
+<summary><b>What is in this fork - layout, numbers, and what did not work</b></summary>
+
+### The machine
+
+3x AMD Instinct MI50 32 GB (gfx906, wave64, 60 CUs), ASUS X99-A, Intel Xeon E5-2673 v4 (20 cores /
+40 threads), 256 GB RDIMM DDR4-2400, one NVMe for the model pack and a RAM disk for the active
+pack. **No peer-to-peer**: BAR0 is 16 GiB against 32 GiB of VRAM, `hipDeviceCanAccessPeer` returns 0,
+no KFD P2P - the tensor-parallel collective runs over a host ring. 150 W board cap per card.
+
+### The layouts, measured
+
+| Layout | Model | Drafter | ms/token | tokens/s |
+|---|---|---|---|---|
+| layer split 15/15/15 on 3 cards | GLM-5.3-Flash, IQ2_S | DFlash2 | **19.72** | **50.7** |
+| layer split 15/15/15 on 3 cards | same | none (AR anchor) | 31.78 | 31.5 |
+| expert split (TP3, all 45 layers per card) | same | none | 20.86 | 47.9 |
+| expert split (TP3) | same | DFlash2 | 31.47 | 31.8 |
+
+The AR anchor is the reference: no drafter, one prompt, 200 new tokens, `temperature=0`, four runs
+discarded, six measured - it reproduces to **0.08%**. The production path with the drafter does not:
+the same prompt produced 62 different answer texts over 80 requests, and the time per token follows
+the text (1.02% spread inside one text trajectory, 17.28% across them). Every comparison in this
+fork therefore only counts when both arms produced the same answer text.
+
+### What did not work (with the numbers)
+
+- **A bigger draft window**: 16 rows instead of 4 cost +18.1% in all eight domains (31.68 -> 37.42
+  ms/token), and the batched window cost +72.0% (39.877 against 23.181 ms/token).
+- **A wider draft by text type**: 0 of 6 runs, +0.74 to +2.54 ms.
+- **The n-gram drafter** instead of the model's own: it lowered acceptance in every domain it
+  drafted in (-2.6 to -7.6 percentage points at the first position) and saved no draft time - the
+  draft round (7.4-7.8 ms) stays, only the tokens are exchanged.
+- **Sharding the draft head over the ranks**: -0.86 ms per round, but -14.1% acceptance and +4.1%
+  per token, because each rank's GEMV rounds differently.
+- **Staggering the verify window under tensor parallel**: +22.95 ms per round - the layer-split
+  overlap works on the CPU lane's answer, which does not exist under tensor parallel.
+- **KV quantization for decode**: Q8_0 KV cost -21.2% decode; it is a capacity lever, not a speed one.
+- **The 150 W cap removed**: +7.5% prefill, no decode change. **ROCm 6.1**: -7.60% decode.
+
+### Where the numbers come from
+
+The measured archive behind this fork is 338 levers from three and a half weeks of work
+(16 November to 10 December 2026): the first measurement in it is 11.27 tokens/s, the current one
+50.7 tokens/s. The technique entries are in the public corpus
+[`lxe/inference-optimization`](https://github.com/lxe/inference-optimization) under `techniques/`
+(search for `gfx906`).
+
+</details>
+
+---
+
 <p align="center">English | <a href="README.ja.md">日本語</a> | <a href="README.zh-CN.md">简体中文</a> | <a href="README.pt-BR.md">Português</a></p>
 
 <p align="center"><img src="assets/maya-logo.png" width="128" alt="Maya logo"></p>
