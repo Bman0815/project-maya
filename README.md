@@ -43,6 +43,21 @@ the drafter is *not*: the same prompt produced 62 different answer texts over 80
 time per token follows the text (1.02 % spread inside one text trajectory, 17.28 % across them).
 Every comparison in this fork therefore only counts when both arms produced the same answer text.
 
+### Where this sits
+
+The upstream list has a row this fork can be measured against — **2x RTX A6000 48 GB, Maya-M,
+131K-token prompts: 50.9 tokens/s decode, 1629 tokens/s prefill** (v1.1.20). This fork runs the same
+tier on the same VRAM total (96 GB) at **50.7 tokens/s decode** — but at a short prompt, not at 131K.
+That is the one number this fork still owes, and it is queued: the KV read per token grows with the
+context, so "50.7 against 50.9" is not the same measurement point until both are taken at the same
+context length.
+
+**Prefill is the side this fork does not win**, and does not try to: **958 tokens/s at 32K** against
+their 1629 at 131K. Extra cards do not move it. The stages run one after another, and 30.2 s of
+prefill decomposed into 14.3 + 15.2 + 15.1 s — the sum is *work / bandwidth of one card*, however the
+layers are spread. It moves with fewer bytes per token, more bandwidth per card, or more parallelism
+*inside* a stage.
+
 ## The machine
 
 | | |
