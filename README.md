@@ -53,7 +53,7 @@ Every comparison in this fork therefore only counts when both arms produced the 
 | GPU link | **no peer-to-peer**: BAR0 16 GiB against 32 GiB of VRAM, no Resizable-BAR, `hipDeviceCanAccessPeer` = 0, no KFD P2P — the tensor-parallel collective runs over a host DDR4 ring, 12.7 GB/s measured |
 | Power | 150 W board cap per card, DPM `high`; `sclk` 1143–1725 MHz |
 | Storage | one NVMe for the model pack, the active pack on a RAM disk (load 85.8 → 33.4 s, decode unchanged) |
-| Software | Linux 6.8, ROCm 7.2.4, AMD Clang; `-DMAYA_ENABLE_CUDA=OFF -DMAYA_ENABLE_HIP=ON -DCMAKE_HIP_ARCHITECTURES=gfx906` |
+| Software | Ubuntu Server 24.04.5 LTS (Noble), kernel 6.8.0-151-generic (the 24.04 GA line, not HWE), ROCm 7.2.4, AMD Clang; `-DMAYA_ENABLE_CUDA=OFF -DMAYA_ENABLE_HIP=ON -DCMAKE_HIP_ARCHITECTURES=gfx906` |
 
 What the hardware forbids: no matrix cores (the only useful dot is `v_dot2_f32_f16`), no packed byte
 arithmetic, no FP8/FP4, no P2P, and a measured memory ceiling of **775 GB/s**, not the datasheet's
