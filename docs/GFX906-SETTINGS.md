@@ -148,27 +148,15 @@ upstream list.
 
 | Workload | Prefill | Source |
 |---|---:|---|
-| 32K prompt | **958 / 955 tokens/s** | d232 aggregate lines (two runs) |
-| chat class, 8,998 tokens | **751 tokens/s** | d232 |
-| 8,218-token prompt, `PREFILL=2048` vs `4096` | 31.05 → **29.46 s** (−5.1 %) | d177 |
+| 6,963-token prompt, 2 chunks of 3,520, 3 cards, 125 W | **230 tokens/s** (30.2 s) | d226 |
+| 8.2k prompt, `PREFILL=2048` vs `4096` | 31.05 → **29.46 s** (−5.1 %) | d177 |
+| 32K prompt | *open* — the "958 tokens/s" in early summaries was **958 ms per 4096-token chunk** of the `gemm gate/up` phase (d165), not a rate | — |
 
-**Why extra cards do not help.** A 6,963-token prompt took 30.2 s and decomposed into
-`CUDA0 14,342 ms · CUDA1 15,163 ms · CUDA2 15,118 ms` (hop overhead 2 × 35 ms = 0.2 %). The three stages
-run one after another, so the total is `work / bandwidth of one card` — independent of how many cards
-the layers are spread over. Two cards make 22–23 layers per card slower, three make 15 layers per card
-faster; the sum stays the same. The hops are not the problem (0.2 %).
+**What extra cards do not fix.** A 6,963-token prompt took 30.2 s wall, while the three stages
+reported 14.3 + 15.2 + 15.1 s = 44.6 s of stage time. The stage times therefore overlap (the chunks of
+one stage run while another stage works), and the earlier reading of this run - "the stages run one
+after another, the sum is work / bandwidth of one card" - does not follow from its own numbers. What
+holds is the negative result: **adding a card did not raise prefill** in our runs, and the prefill
+time sits in bytes per token and in the expert fetching, not in the number of stages. The honest state
+is that the long-context prefill decomposition is **not measured yet** (part of A579).
 
-What does move it:
-
-- **fewer bytes per token** — a lower quant tier, experts loaded less often,
-- **more bandwidth per card** — `mclk` (the power cap is not the lever; the cards were ~100 % busy in
-  decode),
-- **parallelism inside a stage** — several chunks in flight instead of one chunk walking through all
-  three stages. `PREFILL=2048` (equal-length chunks fill the pipeline) is the small version of this and
-  bought 5.1 % on an 8.2k prompt.
-
-**External reference (not measured here, cited):** the upstream list carries a Maya-M row on
-2× RTX A6000 48 GB at 131K-token prompts with **1629 tokens/s prefill and 50.9 tokens/s decode**
-(v1.1.20, contributor #371). This fork reaches 958 tokens/s prefill at 32K — prefill is roughly 60 % of
-that row, decode is at parity, with the caveat that the decode figure here is measured on a short
-prompt and the 131K decode measurement is still open (A579).
