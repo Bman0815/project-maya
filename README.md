@@ -159,6 +159,7 @@ Every row says which Maya release it was measured on.
 | **2x Radeon AI PRO R9700 32 GB** (gfx1201, PCIe 4.0 x8 each), Ryzen 5 3600, 64 GB RAM | Maya-S24 / Maya-M-Derisked, 256K context | 44.1 / 24.9 tokens/s | 704 / 617 tokens/s | v1.1.20 | @gegnep (#395) |
 | **2x RTX 3090 24 GB** (PCIe 4.0 x16, power-capped at 250 W), EPYC 7452, 256 GB RAM | Maya-M / Maya-L, 128K context | 44.0 / 30.2 tokens/s | 860 / 801 tokens/s | v1.1.4 | @orochifj (#165) |
 | **8x AMD Instinct MI50 32 GB** (gfx906, PCIe), EPYC 7K62, 112 GB RAM | Maya-L, 128K context | 43.3 tokens/s | 288 tokens/s | v1.1.52 | @abluesheep (#830) |
+| **3x AMD Instinct MI50 32 GB** (gfx906, PCIe 3.0 x16 each, 125 W cap), Xeon E5-2673 v4, 251 GB DDR4, Ubuntu 24.04, ROCm 7.2.4 | Maya-M, 256K context | **50.6 tokens/s** | 277 tokens/s (145 at 2K) | v1.1.83 + gfx906 fork | @Bman0815 |
 | **2x RTX 3090 24 GB** (PCIe 4.0 x8 each), Ryzen 7 5800X3D, 126 GB RAM, NVMe | Maya-S24, 256K context | 42.9 tokens/s | 879 tokens/s (411 at 2K) | v1.1.25 | @drrck82 (#169) |
 | **RTX PRO 6000 Blackwell 96 GB** (PCIe 5.0 x16), Ryzen 9 9950X3D, 253 GB RAM, Windows 11 | Maya-L, a coding-agent session grown from 265K to 482K tokens | 42.4 tokens/s (median of 51 answers) | - | v1.1.53 | @Andrey0710 (#873) |
 | **2x RTX 4090 24 GB** (PCIe 3.0 + 4.0 x16), 2x Xeon Silver 4309Y, 188 GB RAM | Maya-S24 | 40.5 tokens/s | 1271 tokens/s | v1.1.0 | @fuad00 (#122) |
@@ -337,6 +338,144 @@ MTP drafting rows compare v1.2.6 with the updated Q8_0 `--mtp` drafter (draft wi
 
 A token is about ¾ of a word. The speed holds as a conversation grows, and the first answers after a start are the
 slowest while the caches fill with what you use.
+
+## gfx906 / MI50
+
+This fork is where Maya is measured on AMD's Vega-20-class cards: three Instinct MI50 32 GB, 64-wide
+wavefronts, no matrix cores, no native FP8. Everything that runs here is built from `v_dot2_f32_f16`,
+`v_dot4_i32_i8`, DPP and `ds_swizzle`, and the measured memory ceiling of these cards is 775 GB/s, not
+the 1000 GB/s of the datasheet.
+
+**The machine**
+
+| | |
+|---|---|
+| GPUs | 3x AMD Instinct MI50 32 GB (gfx906), PCIe 3.0 x16 each, power-capped at 125 W each |
+| CPU / RAM | Intel Xeon E5-2673 v4, 251 GB DDR4 |
+| Software | Ubuntu 24.04, ROCm 7.2.4, kernel 6.8 |
+| Model | GLM-5.3-Flash **Maya-M** (IQ2_S, 109 GB), 262,144-token context, int8 KV cache |
+| Tiers | what the cards cannot hold goes to host RAM (the expert tier); the model pack is served from a RAM disk |
+
+**What is different on this card**
+
+- **Wave64, no matrix cores.** There is no MFMA and no native FP8. Every matvec decodes quantised
+  weights and multiplies them with `v_dot2_f32_f16` / `v_dot4_i32_i8`, so the kernel is instruction-
+  and LDS-bound, not tensor-bound. Quantised matvec kernels on this card run at utilisation 0.15-0.26;
+  the best we have is 0.87 after staging the activation in shared memory.
+- **No P2P over PCIe.** All traffic between cards goes through host memory (a mailbox hop measures
+  3.5 us, 12.3 GB/s). Layouts that need a cross-card reduction per layer pay for it here.
+- **The RAM tier is the deciding factor at this VRAM size.** With 96 GB of VRAM across three cards and
+  a 109 GB pack, a large part of the experts lives in host RAM; the number of experts fetched per
+  token, not the card's arithmetic, sets the pace on the layer-split path.
+- **150 W class power, 64 KiB LDS, 60 CUs.** Nothing here is a "grow the block" tuning problem: a
+  block of 256 threads already fills the SIMDs, and one block per CU is the measured optimum for the
+  quantised matvec kernels.
+
+**How these numbers were measured**
+
+- **Decode**: one request at a time, greedy, thinking off, 200 new tokens, four runs discarded, six
+  measured. The figure is the engine's own `predicted_per_token_ms`, not wall-clock and not a client's
+  tokens/s, so host and network jitter stay out of it.
+- **Prefill**: 2K and 8K prompts (1,953 and 7,665 tokens after the tokenizer), rate from
+  `prompt_per_second`, one warm-up read discarded, two measured.
+- **Layout is named in every row.** `TP3` = tensor-parallel over all three cards, `layer split` = 15 /
+  30 / 45 layers per card, `DFlash2` = the model's own draft block, `AR` = autoregressive, no drafter.
+  Numbers from different layouts are not comparable and are never mixed in one cell.
+- **AR is the reference.** Draft acceptance swings with the domain and the session (measured today:
+  40% on German prose, 79% on C++ code, on the same machine and the same prompt shape), so the
+  drafter arm is reported next to AR, never instead of it.
+- Every arm passed a gate before it counted: engine started through the standard start script, both
+  power-DPM levels at `high`, pack served from the RAM disk, and the arm's identity read back from
+  the running process (`layers [0,45)` for TP3 against `[0,15) [15,30) [30,45)` for layer split) -
+  a configuration file on disk does not prove which arm is running.
+
+**Speed** (engine v1.1.83 plus this fork's gfx906 work, 2026-12-10, GLM-5.3-Flash Maya-M IQ2_S)
+
+| Layout | Drafter | Decode | Prefill 2K | Prefill 8K |
+|---|---|---:|---:|---:|
+| layer split 15/30/45 | DFlash2 | **50.6 tok/s** (19.79 ms/token) | 145 tok/s | 277 tok/s |
+| layer split 15/30/45 | AR | 33.8 tok/s (29.60 ms/token) | 142 tok/s | 272 tok/s |
+| TP3 | AR | 46.8 tok/s (21.38 ms/token) | 42.7 tok/s | 43.2 tok/s |
+| TP3 | DFlash2 | 30.7 tok/s (32.59 ms/token) | 41.8 tok/s | 42.3 tok/s |
+
+Two things stand out and both are measured, not inferred: **the drafter pays only on the layer-split
+path** (19.79 against 29.60 ms/token there, 32.59 against 21.38 ms/token under TP3), and **reading a
+prompt is six times faster on the layer-split path** (277 against 43 tok/s at 8K). The read is where
+the three cards can work on one prompt at a time; the TP3 reduction is what makes a single-token step
+fast, and it is exactly what a long prompt cannot use.
+
+Rows for the larger tier (Maya-L, IQ3_S) and for DeepSeek-V4.1-Flash (Maya-S) are missing because
+neither pack runs on this machine yet; they follow with the same harness and the same gates, and no
+number appears here before it has been measured.
+
+**Output domain matters as much as the layout** - same request shape, same 200 tokens, one prompt per
+domain, layer split with the drafter:
+
+| Domain | Decode | Draft acceptance |
+|---|---:|---:|
+| code (Python) | 52.5 tok/s | 74% |
+| code (C++) | 54.1 tok/s | 79% |
+| refactor | 54.9 tok/s | 88% |
+| summarize | 54.2 tok/s | 81% |
+| agent loop (JSON turns) | 55.1 tok/s | 84% |
+| math, step by step | 53.3 tok/s | 77% |
+| prose (English) | 46.0 tok/s | 49% |
+| prose (German) | 43.8 tok/s | 40% |
+
+Prose is 20% slower than code on the same machine, and the whole difference is the draft acceptance
+rate: free text breaks the draft block's guess more often than code or JSON does. A single
+"tokens/s" figure for this model hides a fifth of the machine.
+
+**Under agent load**: with a coding-agent workload (long system prompts, tool-sized turns, two
+conversations) the median decode of a request drops to 34.6 tok/s and prompt reads run at 259 tok/s.
+This server is configured for one request at a time: three requests sent at once finish one after
+another (3.3 s, 6.0 s, 8.9 s for the same 100-token answer), so concurrency is queueing here, not
+parallel decoding.
+
+**What we gained** (measured, before -> after)
+
+| Change | before -> after | where |
+|---|---|---|
+| Router GEMV, several output rows per block | 44.5 -> 8.4 us (**-81%**) | one block per row re-read the activation once per row |
+| HC-down, split reduction | 19.7 -> 15.2 us (**-22.8%**) | one long reduction per block became several partial ones |
+| MoE gate/up, IQ3_S, half-block dispatch | 57.2 -> 50.4 us (-11.9%) | bit-exact |
+| MoE down, IQ4_NL | 32.5 -> 26.5 us (-18.5%) | bit-exact |
+| MoE both stacked, end to end | 89.3 -> 76.2 us (-14.8%), E2E **-0.44%** | the sum of the two rows above does not reach the wall |
+| Model load, host side | 33.4 -> 30.9 s (-7%) | poll the port instead of `sleep 2` |
+| Draft body, rows per warp 4 -> 2 | draft 7.32 -> 6.44 ms/round (-11.9%), **-1.4% end to end** | 118 -> 83 VGPR (Q4_K), one wave per SIMD either way; a form table that split one quant type into three batches lost 15.4 us and was thrown away |
+| Refill off under TP3 | TP3 token step 27.0 -> 21.7 ms (-19.4%) | bit-exact; costs +9.7% on the layer-split path, so it is a TP3-only change |
+| Prefill chunk floor 4 x 1024 between 3K and 6K | 4K: 18.03 -> 17.63 s (-2.3%), 3K -4.7%, 5K -3.3% | KL 3.4e-3 against the 2e-2 gate |
+| MoE gate/up without the degenerate branch | -0.83 ms/token (-3.0%), bit-exact | 128 -> 61 VGPR, 13 spills -> 0, two blocks per CU |
+
+**What did not work** (measured, and not repeated)
+
+| Attempt | measured | why |
+|---|---|---|
+| MLA block kernel rewritten, 144.5 -> 59.7 us/layer (2.4x) | **0.0% end to end** | the GPU idles more than 2 ms per token in that phase window (host-timed); kernel time is not the critical path |
+| Q6_K dequant, -39% instructions per weight | no gain | that node is scale-address bound, not instruction bound |
+| Draft launches fused, 100 -> 54 launches | draft **-2.7% worse** | the draft path is not launch bound |
+| Batched (non-pipelined) verify window | **72% slower** | pipelined is the measured optimum here |
+| LDS staging of the weights, 16-byte aligned loads, several blocks in flight | slower, each | measured and reverted |
+| EXL3 weights on gfx906 | ns/weight 2.50 against the 0.63 gate; -7.4% on the dot product | not competitive on this card, and the quality at equal bit rate is the same, so the bit-rate advantage disappears |
+| Shortening the draft on prose | +0.85 ms/token | the short draft row is the cheap one, not the expensive one |
+
+**The gate rule you need on a small multi-GPU box.** At temperature 0 this build does not answer the
+same question twice: six identical requests produced six different texts (measured today, layer split
+and TP3 alike, and 5 of 6 with no drafter). A verdict therefore never rests on a text hash - it rests
+on the engine's own per-token timings, on KL against teacher-forced logits, or on a bit-exact check
+inside one process where the same kernel runs twice.
+
+**Stumbling blocks we hit so you do not have to**
+
+- **The prompt cache lies quietly.** Even with the prompt cache switched off, a repeated 2K prompt
+  came back with 1,941 cached tokens and a "prefill" of 39 tok/s instead of 43 - every prefill prompt
+  now carries a salt and the measurement is only accepted while `cache_n` reads 0.
+- **A config file is not the arm.** The generated config said `--layer-split 15,30` while the running
+  engine was TP3; only the engine's own `layers [0,45)` line and the process environment settle it.
+- **`nvidia-smi`-style readouts do not exist.** Junction temperature is `temp2_input` in the card's
+  hwmon node; under full load these cards sit near 90 C and the fans are driven by that sensor.
+- **No request-level parallelism.** Expert slots are not request slots: concurrent requests queue, so
+  a concurrency benchmark measures the queue, not the engine.
 
 ## Using it
 

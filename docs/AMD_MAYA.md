@@ -7,6 +7,14 @@ layers (see [Two GPUs](#two-gpus)), and reads pictures too: setup builds the ima
 [CPU image encoder](#cpu-image-encoder-on-linux) stays an option on Linux.
 Windows: see [Windows](#windows).
 
+### gfx906 / MI50
+
+The MI50 (gfx906) setup - three 32 GB cards, no matrix cores, no native FP8, 125 W each - is documented
+in the README section [gfx906 / MI50](../README.md#gfx906--mi50): the machine, the measurement method,
+the measured layouts (layer split against TP3, with and without the drafter), the per-domain decode
+numbers and the changes that were measured and thrown away again. Everything specific to this card
+family belongs there; this page keeps to the AMD build and option reference.
+
 Use a system ROCm 7 installation with its HIP compiler and hipBLAS, Python
 3.10+, CMake 3.24+, and a C++20 compiler. `ROCM_PATH` selects an installation
 outside `/opt/rocm`. Versioned LLVM slots, as Gentoo's
