@@ -10,7 +10,7 @@ measured, patched, and with everything that did not work written down next to ev
 Maya runs large MoE models on your own GPUs. This fork carries the changes and the measurements for
 one specific card — the **AMD Instinct MI50 32 GB (gfx906, wave64, 60 CUs)**, a card without matrix
 cores, without FP8/FP4, and without peer-to-peer. On three of them, serving **GLM-5.3-Flash
-(321 B, 45 layers, MoE, IQ2_S tier)**:
+(321 B, 45 layers, MoE, IQ2_S tier, Maya-M)**:
 
 | Layout | Drafter | ms/token | tokens/s |
 |---|---|---:|---:|
