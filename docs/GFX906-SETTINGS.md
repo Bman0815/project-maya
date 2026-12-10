@@ -141,22 +141,27 @@ number is a median over six and never a single run.
 ## 5. Prefill: what moves it and what does not
 
 Prefill is the side of this rig that does not improve with more cards, and it is worth writing down
-why, because it is the one place where the MI50 pair/triple looks clearly worse than the cards in the
-upstream list.
+why, because it is the one place where the MI50 box looks clearly worse than a small modern rig.
 
-**Anchors on this rig (GLM-5.3-Flash, Maya-M, IQ2_S):**
+**Anchors on this rig (GLM-5.3-Flash, Maya-M, IQ2_S, 3 cards, 125 W):**
 
 | Workload | Prefill | Source |
 |---|---:|---|
-| 6,963-token prompt, 2 chunks of 3,520, 3 cards, 125 W | **230 tokens/s** (30.2 s) | d226 |
+| 21,752-token prompt, `--prefill 4096`, 6 chunks — measured 92.5 s | **235 tokens/s** | d232-prefill §4 |
+| the same prompt at `--prefill 2048` (11 chunks) | **330 tokens/s** (projected from 5.1 s chunks) | d232-prefill §4 |
+| 6,963-token prompt, 2 chunks of 3,520 | **230 tokens/s** (30.2 s) | d226 |
 | 8.2k prompt, `PREFILL=2048` vs `4096` | 31.05 → **29.46 s** (−5.1 %) | d177 |
-| 32K prompt | *open* — the "958 tokens/s" in early summaries was **958 ms per 4096-token chunk** of the `gemm gate/up` phase (d165), not a rate | — |
 
-**What extra cards do not fix.** A 6,963-token prompt took 30.2 s wall, while the three stages
-reported 14.3 + 15.2 + 15.1 s = 44.6 s of stage time. The stage times therefore overlap (the chunks of
-one stage run while another stage works), and the earlier reading of this run - "the stages run one
-after another, the sum is work / bandwidth of one card" - does not follow from its own numbers. What
-holds is the negative result: **adding a card did not raise prefill** in our runs, and the prefill
-time sits in bytes per token and in the expert fetching, not in the number of stages. The honest state
-is that the long-context prefill decomposition is **not measured yet** (part of A579).
+So the prefill class of this box is **185–300 tokens/s**, and the chunk size is the switch that moves
+it: a chunk costs ~0.8 s of fixed work plus its data, `2048` is the optimum on an agent-typical prompt,
+`1024` loses again to the fixed part.
 
+**Two numbers in this tree are wrong and are withdrawn here:**
+
+- "958 / 962 tokens/s at 32K" — 958 was the **milliseconds of one 4096-token chunk of the `gemm gate/up`
+  phase** (d165 §3), and 962 is a **Strata** figure (QFN on 4× RTX 5060 Ti, model fully in memory, no
+  staging over 45 layers). Neither is an MI50 end-to-end rate.
+- "the stages run one after another, so the sum is work / bandwidth of one card" — that run reports
+  14.3 + 15.2 + 15.1 s of stage time inside 30.2 s of wall time, i.e. the chunks **do** overlap.
+
+The honest state: the long-context prefill decomposition (131K) is **not measured yet** (A579).
