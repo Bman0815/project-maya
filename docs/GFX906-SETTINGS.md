@@ -138,3 +138,25 @@ The AR spread is the 0.08 % reference class; the production spread is the answer
 build has at `temperature=0` (six requests, six different answer texts), which is why the production
 number is a median over six and never a single run.
 
+## 5. Prefill: what moves it and what does not
+
+Prefill is the side of this rig that does not improve with more cards, and it is worth writing down
+why, because it is the one place where the MI50 pair/triple looks clearly worse than the cards in the
+upstream list.
+
+**Anchors on this rig (GLM-5.3-Flash, Maya-M, IQ2_S):**
+
+| Workload | Prefill | Source |
+|---|---:|---|
+| 6,963-token prompt, 2 chunks of 3,520, 3 cards, 125 W | **230 tokens/s** (30.2 s) | d226 |
+| 8.2k prompt, `PREFILL=2048` vs `4096` | 31.05 → **29.46 s** (−5.1 %) | d177 |
+| 32K prompt | *open* — the "958 tokens/s" in early summaries was **958 ms per 4096-token chunk** of the `gemm gate/up` phase (d165), not a rate | — |
+
+**What extra cards do not fix.** A 6,963-token prompt took 30.2 s wall, while the three stages
+reported 14.3 + 15.2 + 15.1 s = 44.6 s of stage time. The stage times therefore overlap (the chunks of
+one stage run while another stage works), and the earlier reading of this run - "the stages run one
+after another, the sum is work / bandwidth of one card" - does not follow from its own numbers. What
+holds is the negative result: **adding a card did not raise prefill** in our runs, and the prefill
+time sits in bytes per token and in the expert fetching, not in the number of stages. The honest state
+is that the long-context prefill decomposition is **not measured yet** (part of A579).
+

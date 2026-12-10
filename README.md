@@ -10,7 +10,7 @@ measured, patched, and with everything that did not work written down next to ev
 Maya runs large MoE models on your own GPUs. This fork carries the changes and the measurements for
 one specific card — the **AMD Instinct MI50 32 GB (gfx906, wave64, 60 CUs)**, a card without matrix
 cores, without FP8/FP4, and without peer-to-peer. On three of them, serving **GLM-5.3-Flash
-(321 B, 45 layers, MoE, IQ2_S tier)**:
+(321 B, 45 layers, MoE, IQ2_S tier, Maya-M)**:
 
 | Layout | Drafter | ms/token | tokens/s |
 |---|---|---:|---:|
@@ -52,11 +52,11 @@ That is the one number this fork still owes, and it is queued: the KV read per t
 context, so "50.7 against 50.9" is not the same measurement point until both are taken at the same
 context length.
 
-**Prefill is the side this fork does not win**, and does not try to: **958 tokens/s at 32K** against
-their 1629 at 131K. Extra cards do not move it. The stages run one after another, and 30.2 s of
-prefill decomposed into 14.3 + 15.2 + 15.1 s — the sum is *work / bandwidth of one card*, however the
-layers are spread. It moves with fewer bytes per token, more bandwidth per card, or more parallelism
-*inside* a stage.
+**Prefill is the side this fork does not win**: **230 tokens/s** — a 6,963-token prompt in 30.2 s on
+three cards (d226) — against their 1629 at 131K. One earlier summary in this tree quoted "958 tokens/s
+at 32K"; that was a unit error (958 was the milliseconds of one 4096-token chunk of the `gemm gate/up`
+phase), and it is corrected here rather than kept because it flattered the rig. Where the prefill time
+actually goes at long context is still open; a 131K prefill measurement is part of the queued run.
 
 ## The machine
 
