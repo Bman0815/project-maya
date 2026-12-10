@@ -346,6 +346,14 @@ wavefronts, no matrix cores, no native FP8. Everything that runs here is built f
 `v_dot4_i32_i8`, DPP and `ds_swizzle`, and the measured memory ceiling of these cards is 775 GB/s, not
 the 1000 GB/s of the datasheet.
 
+**The settings, in one line.** `./start-maya.sh` starts this box with the optimal values already set -
+the drafter on, a four-token draft window, the CPU lane at 16 threads in one shared pool, the prefill
+chunk floor at 4 × 1024 - and every one of them carries its number and its work item in a comment
+next to the line. `DFLASH= ./start-maya.sh` starts the same thing without the drafter, which is the
+reproducible AR reference (0.08 % run to run). What each switch bought, in ms/token, and what was
+measured and rejected with its number: [docs/GFX906-SETTINGS.md](docs/GFX906-SETTINGS.md). Nothing in
+that file is a guess; a switch that is proven here is a default, not an opt-in.
+
 **The machine**
 
 | | |
