@@ -43,21 +43,6 @@ the drafter is *not*: the same prompt produced 62 different answer texts over 80
 time per token follows the text (1.02 % spread inside one text trajectory, 17.28 % across them).
 Every comparison in this fork therefore only counts when both arms produced the same answer text.
 
-### Where this sits
-
-The upstream list has a row this fork can be measured against — **2x RTX A6000 48 GB, Maya-M,
-131K-token prompts: 50.9 tokens/s decode, 1629 tokens/s prefill** (v1.1.20). This fork runs the same
-tier on the same VRAM total (96 GB) at **50.7 tokens/s decode** — but at a short prompt, not at 131K.
-That is the one number this fork still owes, and it is queued: the KV read per token grows with the
-context, so "50.7 against 50.9" is not the same measurement point until both are taken at the same
-context length.
-
-**Prefill is the side this fork does not win**: **230 tokens/s** — a 6,963-token prompt in 30.2 s on
-three cards (d226) — against their 1629 at 131K. One earlier summary in this tree quoted "958 tokens/s
-at 32K"; that was a unit error (958 was the milliseconds of one 4096-token chunk of the `gemm gate/up`
-phase), and it is corrected here rather than kept because it flattered the rig. Where the prefill time
-actually goes at long context is still open; a 131K prefill measurement is part of the queued run.
-
 ## The machine
 
 | | |
