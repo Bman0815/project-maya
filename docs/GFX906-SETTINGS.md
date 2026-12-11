@@ -78,6 +78,42 @@ window curve is flat from T=3 to T=6 (40.6 → 41.6 ms, +0.02 rows per row) whil
 | More rows per block in the down kernel (`NR=2`) | 118.94 → 122.30/123.49 µs (−3.2/−3.6 %) | buys a 4th wave (77 → 64 VGPR), pays +33 % instructions per row | A317 |
 | LDS staging of the weights; 16-byte aligned loads; several blocks in flight | each slower, measured, reverted | the quantised matvec here is issue/latency-bound, not load-width-bound | cheat sheet |
 | EXL3 weights on gfx906 | ns/weight **2.50** against the 0.63 gate; −7.4 % on the dot product | not competitive on this card, and the quality at equal bit rate is the same (KL 0.0323 IQ4_K_M against 0.0807 EXL3, top-1 89.2 % against 83.1 %) — the bit-rate advantage disappears | A217, A215, A216 |
+| Refill during the TP3 verify window (`MAYA_GLM_PROMOTE=8`) | **+13.1 %** (32.892 → 37.197 ms/token, three measured requests; fetches 9.21 → 12.41 a token) | the refill displaces the experts the next token routes to; under tensor parallel it is already off by source default (`bg_n = tp_on() ? 0 : 8`), so this switch is an opt-in loss, not a lever | this ledger |
+| Overlapping the demand fetch **inside** the TP3 verify window | the measured ceiling is **23.128 ms** (window width 4) and **23.834 ms** (width 3) — with the fetch removed *completely* | above the 21.667 ms of the same layout without a drafter and above the 20.835 ms the drafter-free TP3 path reaches on the same binary: at zero fetch the window is still 2.3 ms the slower path, so no overlap can pay | this ledger |
+
+### The demand fetch costs 0.7–0.85 ms and the verify window cannot pay for it (2026-12-12)
+
+One binary (the production build), one layout family (tensor parallel over three cards, `MAYA_GLM_TP=3
+MAYA_GLM_TP_RAM=1`), 200-token requests, `temperature=0`, four requests discarded per process. The
+fetch was not modelled: `MAYA_GLM_TRUNK_KEEP=0` leaves every non-resident expert out of the route
+(`glm_fast_path.cu`, the trunk-keep block, and `glm_window.cu` for the window), which removes the PCIe
+pull, the host round trip and the expert's own compute — an upper bound on any overlap, not a target.
+
+| Arm | ms/token (median) | RAM fetches/token | VRAM hit |
+|---|---:|---:|---:|
+| TP3 + drafter, refill **on** (`PROMOTE=8`) | 37.197 | 9.02 / 12.41 / 14.38 | 97.0–97.9 % |
+| TP3 + drafter, refill **off** (= today's default) | 32.892 | 6.74 / 9.21 / 12.03 | 97.5–98.5 % |
+| TP3 + drafter, fetch **ablated** | **23.128** | 0.17–0.33 | 99.8–99.96 % |
+| TP3 + drafter, width 3, fetch ablated | 23.834 | 0.12–0.20 | 99.95–99.97 % |
+| TP3 **no drafter** (AR) | 20.869 | 5.53 / 4.49 / 3.33 | 98.3–99.0 % |
+| TP3 no drafter, fetch **ablated** | **17.911** | 0.12–0.20 | 99.94–99.96 % |
+
+Over all 26 measured requests: `ms/token = 23.938 + 0.837 × fetches/token` (R² 0.88); the two paired
+differences are 1.06 and 1.07 ms a fetch. Two conclusions stand:
+
+- **The verify window is closed on this axis.** Even with the fetch entirely gone it decodes at 23.1 ms,
+  which is 6.7 % above the same layout without the drafter and 11.0 % above the drafter-free path — the
+  window's row price (≈19.4 ms a row) plus two TP collectives a layer is what costs, not the fetch.
+- **The drafter-free path is where the same lever is worth work.** Removing the fetch there is −14.2 %
+  (20.869 → 17.911 ms), i.e. 0.69 ms a fetch against ~0.46 ms of layer compute: the copy fits inside the
+  layer. That is the configuration to build the within-layer overlap in (split the wait from the copy,
+  compute the resident experts' gate/up in between, keep the down pass and its plan order untouched so
+  the arithmetic stays bit-exact).
+
+`MAYA_GLM_MISS_SKIP_W` does **not** reach the verify window — `fast_moe_window` passes `miss_skip_w =
+0.0f` to the routing call, so that switch measures nothing there; `MAYA_GLM_TRUNK_KEEP=0` is the ablation
+that works.
+
 
 ### Not a switch — source changes that are in the binary
 
