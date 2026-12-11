@@ -19,6 +19,23 @@ cores, without FP8/FP4, and without peer-to-peer. On three of them, serving **GL
 | expert split (TP3, all 45 layers on every card) | none | 20.86 | 47.9 |
 | expert split (TP3, all 45 layers on every card) | DFlash2 | 31.47 | 31.8 |
 
+### At 131k tokens of prompt (11 Dec 2026)
+
+Same cards, same binary, one prompt of 131,053 tokens, 200-token answer, `temperature=0`, four runs
+discarded. Both arms decoded the identical text (the engine's `MAYA_GLM_SPEC_FOLLOW` forces it), so
+this is a like-for-like row:
+
+| Layout | Drafter | ms/token | tokens/s | prefill |
+|---|---|---:|---:|---:|
+| layer split 15/15/15 on 3 cards | DFlash2 | **33.64** | **29.7** | **368 tokens/s** |
+| layer split 15/15/15 on 3 cards | none (AR) | 45.22 | 22.1 | 366 tokens/s |
+
+A long prompt does not slow the prefill down — it reads at 368 tokens/s against 235–330 tokens/s at
+8–22k, because the expert cache is warm after the first chunk. The decode pays the longer KV path
+once per *round*: production 19.56 → 33.64 ms, AR 29.46 → 45.22 ms. Against a 2× RTX A6000 entry at
+131k (60.7/50.9/32.1 tokens/s decode, 1726/1629/1298 tokens/s prefill) this rig sits level with its
+slowest decode column and 3.5× under its slowest prefill. Details: `docs/GFX906-SETTINGS.md` §5.
+
 ### Maya as it was, and this fork now — same three cards
 
 | | ms/token | tokens/s |
