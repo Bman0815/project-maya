@@ -436,3 +436,56 @@ experts cost **133.3 us**, not 294.1. Measured from the engine's own phase table
 Verdict: no switch adopted - the post is an accounting correction. What changes is the model: F must be
 carried as a function of T (586.5 / 1250.4 us a layer at T=1 / T=4), and the T=4 attack surface is HC and
 routing, not the collective and not the expert kernel.
+
+
+## The TP3 + drafter combination, measured with every brake at once (A624, 2026-12-11)
+
+The question was whether the switches that lost **one at a time** win **together**: refill off
+(`PROMOTE=0`), two rows per warp at four columns (`MV_ROWS_FORM=1`), the window driven at `SPEC=4`,
+no profiling. Six arms, two interleaved rounds, one process per arm, four runs discarded, three
+measured, 200 new tokens at `temperature=0`, metric `predicted_ms / predicted_n`, engine gate 11/11
+valid.
+
+| Arm | Layout / path | ms/token (mean of both rounds) |
+|---|---|---|
+| AR | TP3, no drafter | 20.835 (anchor 20.86 reproduces to -0.12 %) |
+| A5 | layer split + drafter | **20.680** (anchor 19.559, +5.73 % this session) |
+| A4 | TP3 + window, `SPEC=3` | **29.784** |
+| A2/A3 | TP3 + window, `SPEC=4`, with `PROMOTE=0` explicit or default | 32.942 |
+| A2p8 | A2 with the refill on (`PROMOTE=8`) | 37.278 (+13.25 %) |
+
+- **Three of the four "brakes" were already the default.** `bg_n = tp_on() ? 0 : 8` has been in
+  `glm_fast_path.cu:6897` since A369, `MV_ROWS_FORM=1` and `SPEC=4` sit in the settings file. The
+  identity arm proves it rather than asserting it: A3 (with `PROMOTE=0` spelled out) counted the
+  **same** fetches as A2 to the last digit (6.74 / 9.21 / 12.03), produced the **same** three text
+  hashes, and differed by 0.18 %. The counter-control `PROMOTE=8` moved the same arm by **+13.25 %**
+  (9.21 -> 12.41 fetches in the same slot of the sequence) with identical texts.
+- **The window width is the only lever left, and it is worth 9.6 %.** `SPEC=3` against `SPEC=4`:
+  32.942 -> 29.784 ms/token (**-9.59 %**), and both rounds reproduce bit-identically (A2 32.9175 vs
+  32.9665, A4 29.774 vs 29.794, same fetch counters, same text hashes). The win is **not** the window
+  -- the window falls 62.0-87.9 -> 52.3-58.3 ms a round while tokens a round fall 2.21-3.14 ->
+  1.93-2.26 -- it is the fetch counter: 9.21 -> 4.74 fetches a token, and 3.16 ms / 4.47 fetches =
+  0.706 ms a fetch, the same slope A272 found over eight measurements (0.798 ms, r = 0.972). Fewer
+  drafted rows route fewer experts, so less has to come from RAM.
+- **The gap is placement, not arithmetic or staffing.** Under TP3 the drafter costs +9 ms/token
+  (20.835 -> 29.784) while in the layer split it gains 0.2 ms (20.835 against 20.680, both measured
+  today). The drafter itself is cheap (5.3-5.5 ms a round); what hurts is that T+1 routed rows
+  multiply the expert union, and TP3 fetches that union from RAM (4.74-12.03 a token) where the
+  layer split holds it in one card's VRAM (0.01-0.19). **The axis is closed**: no switch on this
+  axis reaches the 19.559 anchor, and a rebuild would have to keep the window's expert union in VRAM
+  (more slots a card, or pinning the window's routes) -- a pool question, not a kernel question.
+- **Two measurement facts worth carrying:** the TP3 path reproduces between processes (same fetches,
+  same texts), the layer split does not (20.485 -> 21.055 with different texts) -- so the T=0
+  non-determinism note applies to the layer split only. And a long-lived TP3 process shows no drift:
+  12 requests x 400 tokens in one process, 30.83 -> 30.41 ms/token first to last, 12/12 valid, no
+  NaN line (the A406 refutation holds on this binary).
+- **Etappe 0, answered at code level:** the acceptance difference between TP3 (54.7 %) and the layer
+  split (65.4 %) cannot come from a sharded head. `tp_head_pick` (`glm_tp.cu:64-77`) joins one
+  `(index, value bits)` argmax pair per member, "the highest value wins, a tie the lower index" --
+  bit-identical to one argmax over the whole row, the same construction SGLang uses
+  (`sharded_verify.py:1-12`, int64 keys plus one cross-rank exchange; its accept/selector decisions
+  are broadcast from rank 0, `spec_tp_sync.py:26-46`). The difference is the tensor-parallel
+  arithmetic itself (KL 5.02e-2 against the layer split, A311/A463), not the selector.
+
+Raw data: `run/kette/A624/{A624/w1.md, A624/w1/{bench_a624.py, window_a624.sh}, atlas/A624-w1.json}`,
+box `/root/a624/{ledger-a624.jsonl, raw/, stats-A2.txt, stats-A4.txt}`.
