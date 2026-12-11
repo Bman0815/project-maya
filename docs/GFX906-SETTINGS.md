@@ -27,6 +27,7 @@ is a microbench and never a decision.
 | `CTX` / `KV` | 262144 / `int8` | capacity, not a speed lever on this box | — | start value |
 | `PREFILL` | `2048` (not 4096) | equal-length chunks fill the three-stage pipeline: prefill 8,218 tok 31.05 → **29.46 s (−5.1 %)**, 32,818 tok 108.29 → **97.69 s (−9.8 %)**, 12,933 tok −10.9 %; AR decode unchanged (32.562 → 32.374 ms) | AR, prefill wall | A108 |
 | `MAYA_GLM_PREFILL_MIN_CHUNKS` | `4,1024` | between 3k and 6k prompt tokens the planner splits into 4 × 1088 instead of 3 × 1408: 4k 18.03 → **17.63 s (−2.3 %)**, 3k **−4.7 %**, 5k **−3.3 %**; outside 3k…6k a no-op | mean KL **3.4e-3** (gate 2e-2), top-1 98.44 % | A324 |
+| `MAYA_GLM_PREFILL_SUB` | `2048` | one mixer sub-batch per 2048-token chunk instead of two of 1024 — each dense projection is dequantised once per sub-batch and its weight read once per sub-batch: 8,222 tok 29.18 → **27.18 s (−6.9 %)**, 21,751 tok 68.99 → **66.87 s (−3.1 %, 315 → 325 tok/s)** | AR 29.319/29.342 ms against the 29.458 anchor, same text hash 2/2 | A580 |
 | `MAYA_RAMDISK` | `1` | pack from the RAM disk instead of NVMe: load 85.8 → **33.4 s**, AR unchanged (32.27 ms) | AR | A115 |
 | `MAYA_GLM_RAM_GB` | `25` | pins the host-RAM tier: deterministic over 3/3 starts, full slot coverage (13,265). Without it the tier wanders by ×1.7 and the engine starts reading from disk | 3/3 starts | A063 |
 | `MAYA_GLM_CPU_SHARED` | `1` | one shared CPU pool instead of two: 0.511 → **0.287 ms/expert**, 49.06 → **36.57 ms/token (−25.5 %)** | not measured (time only) | d177 |
@@ -149,12 +150,32 @@ why, because it is the one place where the MI50 box looks clearly worse than a s
 |---|---:|---|
 | 21,752-token prompt, `--prefill 4096`, 6 chunks — measured 92.5 s | **235 tokens/s** | d232-prefill §4 |
 | the same prompt at `--prefill 2048` (11 chunks) | **330 tokens/s** (projected from 5.1 s chunks) | d232-prefill §4 |
+| 21,751-token prompt, `PREFILL=2048` + `MAYA_GLM_PREFILL_SUB=1024`, 3 runs | **315.3 tokens/s** (68.99 s, median) — the projection below, now measured | A580 |
+| the same prompt, `MAYA_GLM_PREFILL_SUB=2048`, 3 runs | **325.3 tokens/s** (66.87 s) | A580 |
+| 8,219-token prompt, `SUB=2048` | 29.18 → **27.18 s (−6.9 %, 301 tokens/s)** | A580 |
 | 6,963-token prompt, 2 chunks of 3,520 | **230 tokens/s** (30.2 s) | d226 |
 | 8.2k prompt, `PREFILL=2048` vs `4096` | 31.05 → **29.46 s** (−5.1 %) | d177 |
 
 So the prefill class of this box is **185–330 tokens/s** (368 at 131k, see below), and the chunk size is the switch that moves
 it: a chunk costs ~0.8 s of fixed work plus its data, `2048` is the optimum on an agent-typical prompt,
 `1024` loses again to the fixed part.
+
+**Where a 2048-token chunk's wall goes (measured 2026-12-11, A580).** The engine prints one line per
+chunk (`glm_prefill.cu:5036`), so the split is read, not inferred:
+
+```
+CUDA1 (layers 15-30)  wall 4,880 ms | copy lane 4,520 ms: copies 207 @ 11.8 GB/s (= 220 ms of DMA)
+                                      | ring wait 1,628 ms | mixer windows 2,684 ms
+                      pcie 2.44 GB (all from the RAM tier) | experts staged 306, resident 33
+CUDA0 (layers 0-15)   wall 4,544 ms | copies 29 | ring wait 0 | mixer windows 3,348 ms | pcie 0.16 GB
+```
+
+Two findings that set the next rounds: the arithmetic (`mixer windows`) is 55–73 % of the chunk, and the
+expert staging is *not* bandwidth — 2.4 GB at 11.8 GB/s is 220 ms, the other 1.6 s is the ring waiting
+for a staging slot (12 slots, `NG=3 × GE=4`, `glm_prefill.cu:721`). Cards 1 and 2 hold 222–249 of 256
+experts per layer in a 28.2 GB pool on a 32 GB card, so ~300 experts per chunk are fetched one group at
+a time. A prestage ring of 19 slots (163 MB, `MAYA_GLM_PRESTAGE=32`) measured **no change**
+(27,171 against 27,178 ms at 8.2k) — it competes with the same pool.
 
 **Two numbers in this tree are wrong and are withdrawn here:**
 
