@@ -105,8 +105,9 @@ differences are 1.06 and 1.07 ms a fetch. Two conclusions stand:
   which is 6.7 % above the same layout without the drafter and 11.0 % above the drafter-free path — the
   window's row price (≈19.4 ms a row) plus two TP collectives a layer is what costs, not the fetch.
 - **The drafter-free path is where the same lever is worth work.** Removing the fetch there is −14.2 %
-  (20.869 → 17.911 ms), i.e. 0.69 ms a fetch against ~0.46 ms of layer compute: the copy fits inside the
-  layer. That is the configuration to build the within-layer overlap in (split the wait from the copy,
+  (20.869 → 17.911 ms; the ablation also drops the experts' own compute, worth 0.19 ms, so the ceiling is
+  18.10 ms and still 7.5 % under the anchor), i.e. 0.69 ms a fetch against ~0.46 ms of layer compute:
+  the copy fits inside the layer. That is the configuration to build the within-layer overlap in (split the wait from the copy,
   compute the resident experts' gate/up in between, keep the down pass and its plan order untouched so
   the arithmetic stays bit-exact).
 
