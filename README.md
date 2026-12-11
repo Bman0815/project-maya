@@ -19,6 +19,23 @@ cores, without FP8/FP4, and without peer-to-peer. On three of them, serving **GL
 | expert split (TP3, all 45 layers on every card) | none | 20.86 | 47.9 |
 | expert split (TP3, all 45 layers on every card) | DFlash2 | 31.47 | 31.8 |
 
+### At 131k tokens of prompt (11 Dec 2026)
+
+Same cards, same binary, one prompt of 131,053 tokens, 200-token answer, `temperature=0`, four runs
+discarded. Both arms decoded the identical text (the engine's `MAYA_GLM_SPEC_FOLLOW` forces it), so
+this is a like-for-like row:
+
+| Layout | Drafter | ms/token | tokens/s | prefill |
+|---|---|---:|---:|---:|
+| layer split 15/15/15 on 3 cards | DFlash2 | **33.64** | **29.7** | **368 tokens/s** |
+| layer split 15/15/15 on 3 cards | none (AR) | 45.22 | 22.1 | 366 tokens/s |
+
+A long prompt does not slow the prefill down — it reads at 368 tokens/s against 235–330 tokens/s at
+8–22k, because the expert cache is warm after the first chunk. The decode pays the longer KV path
+once per *round*: production 19.56 → 33.64 ms, AR 29.46 → 45.22 ms. Against a 2× RTX A6000 entry at
+131k (60.7/50.9/32.1 tokens/s decode, 1726/1629/1298 tokens/s prefill) this rig sits level with its
+slowest decode column and 3.5× under its slowest prefill. Details: `docs/GFX906-SETTINGS.md` §5.
+
 ### Maya as it was, and this fork now — same three cards
 
 | | ms/token | tokens/s |
@@ -93,6 +110,8 @@ Every value in that script carries the number it was measured at and the work it
 | | |
 |---|---|
 | **The engine changes** | branch [`gfx906-v1.1.83`](/Bman0815/project-maya/tree/gfx906-v1.1.83) — 14 files, +2919/−186, the v1.1.83 base. Porting the set to the current release is in progress. |
+| **Where the time goes** | [`docs/GFX906-CHAIN.md`](docs/GFX906-CHAIN.md) — the token path link by link: the 15 kernels with their milliseconds and share of the wall, what we changed in each (before → after, bit-exactness, work item), the prefill chunk arithmetic, and which parts are still untouched. |
+| **How it got here** | [`docs/GFX906-ROADMAP.md`](docs/GFX906-ROADMAP.md) — 11.27 → 50.7 tokens/s: the timeline with dates, the same chain in before/after order, the TP3 construction site, the hardware, and everything that was measured and did not work. |
 | **Every switch, with its number** | [`docs/GFX906-SETTINGS.md`](docs/GFX906-SETTINGS.md) — the ledger: what was adopted, what was measured and rejected, and why. |
 | **The technique entries** | public corpus [`lxe/inference-optimization`](https://github.com/lxe/inference-optimization), search `gfx906` — kernels, drafter, prefill, offload, and the measurement discipline. |
 | **The engine itself** | [upstream Maya](https://github.com/mw00/project-maya) — install, model picker, all other cards and backends. This fork only changes what the MI50 needs. |
