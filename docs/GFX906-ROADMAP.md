@@ -336,3 +336,57 @@ Arm B: three instances, one card each, one serve process each, `--parallel 1`, o
   at one stream against 15.35 tok/s at three (0.46x), with `vram_hit` falling from 0.93 to 0.88-0.90.
   An earlier four-session measurement that showed 1.49x (A125) used four **identical** pillar prompts,
   i.e. shared routes.
+
+## What a smaller VRAM budget costs: the 84 -> 30 GB curve (A555, 11 Dec)
+
+A551 left the question open in numbers: an instance per card holds 21 GB of experts against a 105 GB
+model. This measurement walks the other axis — the same sharded instance with one parameter moved, its
+VRAM budget — and prices each gigabyte. Parameter: `MAYA_GLM_POOL_GB` per part (the pool cap), path AR
+(no drafter, no MTP), layer split 15,30, RAM tier 25 GB fixed, context 262144, KV int8, 84-token prompt,
+200 generated tokens, T=0, one discarded warm-up plus three measurements per step, one fresh process per
+step, e2e gate valid in 8 of 8 setups. Arm identity: the engine's `expert pool X GB` line and the
+`vram_gb`/`vram_slots` figures of `/metrics`.
+
+| pool total | per card | slots | ms/token (median of 3) | VRAM hit | disk reads/tok | promotions/tok | CPU lane ms/tok |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 84.2 (default) | 28.1 | 10406 | **29.59** | 98.1 % | 0.00 | 0.20 | 3.15 |
+| 70.0 | 23.3 | 8647 | 30.91 | 96.1 % | 0.58 | 0.81 | 5.13 |
+| 60.0 | 20.0 | 7410 | 33.42 | 93.6 % | 1.74 | 2.40 | 8.14 |
+| 50.0 | 16.7 | 6174 | 44.91 | 87.6 % | 8.56 | 9.81 | 12.46 |
+| 45.0 | 15.0 | 5557 | 52.26 | 83.3 % | 14.64 | 15.60 | 13.79 |
+| 40.0 | 13.3 | 4940 | 59.02 | 80.8 % | 19.39 | 19.79 | 16.09 |
+| 35.0 | 11.7 | 4325 | 64.61 | 77.5 % | 23.47 | 23.55 | 18.02 |
+| 30.0 | 10.0 | 3707 | **76.75** | 71.6 % | 35.06 | 31.82 | 20.46 |
+
+- **The curve is piecewise linear with two knees, and neither should be smoothed away:**
+  0.094 ms/GB from 84 to 70 GB, 0.250 from 70 to 60, **1.269 ms/GB from 60 to 35** (five points, worst
+  residual 0.85 ms) and **2.43 ms/GB from 35 to 30**. A single straight line through 30-60 GB misses by
+  2.97 ms. From 60 to 30 GB the token costs 33.42 -> 76.75 ms (+129 %).
+- **The PCIe arm is the linear term.** A promotion copies one expert (8.3 MiB) into a pool slot, after
+  which it hits; 0.20 -> 31.82 promotions per token are 2 -> 264 MB/token, and at the measured
+  12.7 GB/s that is 0.71 ms/GB of the 1.27. The rest sits in the two other columns the engine reports:
+  disk reads 0.84 -> 16.03 ms and the CPU lane 8.14 -> 20.46 ms, the latter at a **constant 0.41 ms per
+  expert** across all eight steps. Below 35 GB the promotion rate tips into the disk read rate
+  (23.5 -> 35.1 per token) — that is the second knee.
+- **Cost per hit point** is 0.90-2.68 ms. The old 51 ms/token instance priced a hit point at 1.54 ms
+  (FINDINGS d173); the new instance sits in the same band and simply has more hit points to spend.
+- **Within a step the time falls measurement by measurement** (30 GB: 80.29 -> 76.75 -> 70.80 ms,
+  promotions 33.6 -> 27.4 per token): a fresh process promotes its working set first. The median is the
+  honest figure for an instance that was just started; the last value is the run-in state.
+- **An instance per card does not carry, and PCIe is not what kills it.** One card would hold 105 GB of
+  experts in a 21.2 GB pool (18 % of the bytes; 52 % of routes by skew, 103 disk reads/token). Three
+  such instances move 3 x 103.1 x 8.3 MiB = 2.51 GB per token-triple, i.e. 202 ms at 12.7 GB/s — a
+  ceiling of 5.07 token-triples/s even with infinitely fast arithmetic, against the measured 1.88 tok/s
+  and the sharded instance's 15.35 tok/s engine rate. Three RAM tiers (79-89 GB pinned) fit in a 251 GB
+  host beside the RAM-disk pack; the residency is the brake, not the RAM and not the link. Four 16 GB
+  cards (64 GB total) do not change it either — the pack is 105 GB.
+- **Context is not layout-free.** The state checkpoint costs 152.7 MB + 7.22 KiB/token (24 checkpoints,
+  zero residual): 32k = 395 MB = 31 ms over 12.7 GB/s, 128k = 1.12 GB = 88 ms. `slot_load` refuses a
+  checkpoint whose part count or per-part layer range differs (`nh != halves.size()`, `hdr[0] != l0_`,
+  `hdr[1] != l1_`, "the slot's layout differs from this model's"), so a conversation cannot move between
+  a 3-part instance and a one-card instance without a per-part converter.
+
+Verdict: no switch was adopted — the curve confirms the shared instance as the default (84.2 GB,
+29.59 ms, 98.1 % hit) and gives the architecture question its arithmetic. Follow-ups: the same curve
+with a 60 GB RAM tier at 40 and 30 GB VRAM (does the disk tier or the residency cost the lower half?),
+and the 35 GB knee on a 2.5 GB raster.

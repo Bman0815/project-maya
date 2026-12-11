@@ -107,6 +107,23 @@ Measured in a microbench or in one arm only, not yet at the pillar — they must
 | `MALLOC_ARENA_MAX=2` | +6.5 % in a foreign measurement, not reproduced here | A106 |
 | `mv_kernel_t` with `MAYA_IQ_MV_NS` semantics | the −20.6 % kernel in the *right* engine; unmeasured | A452 |
 
+### What a VRAM budget below the default costs (A555, 11 Dec) — a price list, not a switch
+
+`MAYA_GLM_POOL_GB` caps the expert pool per part. Nothing below is adopted; the default (auto, 84.2 GB
+on three 32 GB cards) stays. AR path, layer split 15,30, RAM tier 25 GB, 200-token pillar, median of
+three:
+
+| pool total | 84.2 | 70 | 60 | 50 | 45 | 40 | 35 | 30 GB |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| ms/token | 29.59 | 30.91 | 33.42 | 44.91 | 52.26 | 59.02 | 64.61 | 76.75 |
+| VRAM hit | 98.1 % | 96.1 % | 93.6 % | 87.6 % | 83.3 % | 80.8 % | 77.5 % | 71.6 % |
+
+Piecewise linear, two knees that must not be smoothed: 0.09-0.25 ms/GB above 60 GB, 1.27 ms/GB from
+60 to 35, 2.43 ms/GB from 35 to 30. The linear term is the PCIe promotion (8.3 MiB per promoted
+expert, 0.71 ms/GB at 12.7 GB/s); the CPU lane costs a constant 0.41 ms per expert at every budget.
+Do not read this as a recommendation to lower the pool — it is the price of doing so, and the reason
+one instance per card does not carry (roadmap, A551/A555).
+
 ---
 
 ## 4. Reproducing the two anchors
