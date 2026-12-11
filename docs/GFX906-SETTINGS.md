@@ -105,6 +105,7 @@ Measured in a microbench or in one arm only, not yet at the pillar — they must
 | `WIN_COMMIT_WAIT`, `WIN_LANES` | not part of the batched window, still open | A136 |
 | `MALLOC_ARENA_MAX=2` | +6.5 % in a foreign measurement, not reproduced here | A106 |
 | `mv_kernel_t` with `MAYA_IQ_MV_NS` semantics | the −20.6 % kernel in the *right* engine; unmeasured | A452 |
+| Stream-K over K for the expert gate/up (`moe_gate_up`) | **not measured, geometry closes it for the task shape:** the live grid is `(n_ff/32, k)` = 64 × k blocks (`glm_fast.cu:6940`, `GU_ROWS` 32), i.e. 512 blocks at k=8, 256 at k=4 and 63–84 at TP3 1/3 width (672 rows/card, A322); capacity is 120 resident blocks (60 CU × 2 blocks/CU at 61 VGPR, A322). Variant a fires only while `tiles < slots`, and at 64 tiles the Stream-K plan yields 118 blocks — **the same single wave** (fill 0.53 → 0.98), so zero idle is saved for 720 KB of scratch plus an atomic fixup. The one live shape where it fires is 63–84 blocks (TP3 1/3), and there the ordered float sum makes it a KL-gate change, not a bit-gate one. Prototype planner + kernel + host model: `run/kette/A026/A026/w1/kernel.hip` (compiles, `SELFTEST ok`, 947 instr / 52 VGPR / 0 spill) | A026 |
 
 ---
 
@@ -213,3 +214,63 @@ Against a 2× RTX A6000 entry that lists 131k-token prompts at 60.7/50.9/32.1 to
 **slowest** decode column (29.7 against 32.1) and **3.5× under** its slowest prefill (368 against
 1298). Which three configurations those three columns are is not stated in the entry, so only the
 weakest column is a fair comparison — that is the line to quote, not an average.
+
+## 6. Prefill MoE: the grouped-ragged decomposition, measured (2026-12-11, A035)
+
+Today's prefill calls `moe_gate_up_kernel` once per token, so a prefill chunk re-reads each expert's
+gate/up rows once per token that routes to it. The alternative — one work item per (expert, m-block of
+8 tokens, 32-row tile), weights read once per m-block — was measured against today's decomposition in
+one harness, both arms with the same arithmetic (int8 rows, dp4a, one fp32 row scale), replayed over a
+**captured routing log** (42 layers x 3,170 tokens, top-8 of 288: 1,065,120 pairs, per-expert count
+min 1 / median 62 / max 2,331).
+
+| replay | per-token (today) | m-block of 8 | factor | weight bytes |
+|---|---:|---:|---:|---:|
+| full captured distribution, 42 layers | 88,462 ms | 17,977 ms | **4.92x** | 7.69x fewer |
+| engine chunk, 390 tokens per layer | 259.2 ms/layer | 59.2 ms/layer | **4.37x** | 6.09x fewer |
+| one expert, 2,331 tokens | 329.0 ms | 46.1 ms | 7.14x | 8.00x fewer |
+| one expert, 8 tokens | 1.11 ms | 0.61 ms | 1.82x | 8.00x fewer |
+
+- The two arms are **bit-identical** (51,937,280 values, 0 differences): the split is exact, the integer
+  K-sum is associative, one float expression per output.
+- Achieved weight rate: 202 GB/s today's arm, 129 GB/s grouped (26 % / 17 % of the measured 775 GB/s
+  ceiling). The grouped arm loses 1.57x per byte; that is where a third of the byte gain goes.
+- Anchor: at the engine's 2.5625 bpw density the today-arm costs 259.2 x 2.5625/8 = 83.0 ms per layer
+  chunk against the engine's measured 83.3 ms MoE wall per layer — the harness reproduces the engine's
+  rate to 0.4 %, so the ratio is transferable. With gate+up at 2/3 of that wall (5.374 against 2.687 MB
+  per expert) the grouped arm predicts ~12.7 ms, i.e. **-42.8 ms per layer chunk, -51 % of the MoE
+  wall** (if the whole 83.3 ms were gate+up: -64.3 ms, -77 %).
+- Not yet proven: the pipeline. The engine may already group up to 4 tokens (`wd_mu = 4`), and launch
+  overlap can shrink the gain. Wire the decomposition onto the IQ2_S row path and measure the pillar
+  first.
+- Stream-K stays out: with 64 tiles per expert against 120 resident block slots it is the same single
+  wave, so it saves no idle time (A026, geometry, no measurement needed).
+- Open: why the m-block arm runs at 129 GB/s instead of 200 (110 VGPR, 2 blocks/CU, the 8-token inner
+  loop). LDS staging of the activation is the next candidate.
+
+### Measured after this file was first written (11 December, A579 / A580)
+
+The prefill numbers above are the 30 November state. Two measurements have moved them:
+
+| Workload | then | 11 December | source |
+|---|---:|---:|---|
+| 21,752-token prompt | 235 t/s (projected 330 at 2048-chunks) | **315 t/s baseline, 325 t/s with `PREFILL_SUB=2048`** | A580 |
+| 8,222-token prompt | — | **280.7 → 301.4 t/s** with `PREFILL_SUB=2048` (−6.87 %) | A580 |
+| 131,053-token prompt | *never measured* | **368.1 t/s** (prod) / 366.4 (AR), spread 0.4 % / 0.2 % | A579 |
+| chunk sweep 1024 / 2048 / 4096 | projected | **306.6 / 336.2 / 320.7 t/s** measured; `c0 = 800.5 ms` fixed per chunk, `c1 = 2.101 ms/token`, optimum 2035 tokens | A023 |
+
+**`MAYA_GLM_PREFILL_SUB=2048`** (mixer sub-batch, was 1024) is in `start-maya.sh` as the default: −3.07 %
+at 21,751 tokens and −6.87 % at 8,222 tokens, both signs negative, spread inside the arm ≤ 0.4 %. It
+costs VRAM: the prompt path borrows 1,169 → 1,884 MB, so the pool holds ~86 fewer experts while a
+prompt runs. Set `MAYA_GLM_PREFILL_SUB=1024` to get those experts back.
+
+**Decode at 131K context** (same layout, same binary, all twelve answers one sha `3b93f7488324f58f`):
+
+| arm | ms/token | tokens/s |
+|---|---:|---:|
+| production (DFlash2) | 33.641 | **29.7** |
+| AR (no drafter) | 45.222 | **22.1** |
+
+So decode at 131K is **1.7× the short-prompt cost** (19.559 → 33.641 ms production), and the drafter
+still saves 25.6 % there. Any comparison against a leaderboard row measured at 131K has to use these
+numbers, not the 50.7 of a short prompt.

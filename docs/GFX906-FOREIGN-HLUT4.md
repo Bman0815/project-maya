@@ -93,7 +93,7 @@ shape, all 0 or PASS, `nonzero` counted so a zero-versus-zero match cannot pass 
   HLUT4 decoder at equal byte count. The runs differ in launch size (8192 rows, 256 blocks here) and
   neither is an equal-byte control for the other; the point stays open rather than explained away.
 * Cold start (one launch per host round trip) costs 4.6 us at the production shape and 6.9 us at the
-  TP3 width — 13.6 % and 45.8 % of the kernel time. Any per-call GB/s figure quoted for these shapes
+  TP3 width — 13.5 % and 45.8 % of the kernel time. Any per-call GB/s figure quoted for these shapes
   carries that share; the ranking of the arms does not.
 
 Raw data: `run/kette/A043/A043/w1/run_w2.log`; decomposition `run/kette/A043/atlas/A043-w1.json`;
