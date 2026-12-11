@@ -110,6 +110,8 @@ Every value in that script carries the number it was measured at and the work it
 | | |
 |---|---|
 | **The engine changes** | branch [`gfx906-v1.1.83`](/Bman0815/project-maya/tree/gfx906-v1.1.83) — 14 files, +2919/−186, the v1.1.83 base. Porting the set to the current release is in progress. |
+| **Where the time goes** | [`docs/GFX906-CHAIN.md`](docs/GFX906-CHAIN.md) — the token path link by link: the 15 kernels with their milliseconds and share of the wall, what we changed in each (before → after, bit-exactness, work item), the prefill chunk arithmetic, and which parts are still untouched. |
+| **How it got here** | [`docs/GFX906-ROADMAP.md`](docs/GFX906-ROADMAP.md) — 11.27 → 50.7 tokens/s: the timeline with dates, the same chain in before/after order, the TP3 construction site, the hardware, and everything that was measured and did not work. |
 | **Every switch, with its number** | [`docs/GFX906-SETTINGS.md`](docs/GFX906-SETTINGS.md) — the ledger: what was adopted, what was measured and rejected, and why. |
 | **The technique entries** | public corpus [`lxe/inference-optimization`](https://github.com/lxe/inference-optimization), search `gfx906` — kernels, drafter, prefill, offload, and the measurement discipline. |
 | **The engine itself** | [upstream Maya](https://github.com/mw00/project-maya) — install, model picker, all other cards and backends. This fork only changes what the MI50 needs. |
