@@ -1,0 +1,293 @@
+# gfx906 roadmap: 11.27 → 50.7 tokens/s on three MI50s
+
+This fork runs GLM-5.3-Flash (Maya-M, IQ2_S) on AMD Instinct MI50 (`gfx906`, wave64). This is the
+engineering trail: the start, every decode anchor, which kernel in which file carries each gain, where
+TP3 is stuck, what more VRAM would buy, and what did not work. Every number carries its post ID
+(`d…` = day epoch, `A…` = work item); anything not in the archive is marked `not measured`.
+
+Until 5 December the numbers are **two-card** numbers; from A267 they are **three-card** numbers, so the
+timeline is a sequence of anchors, not a curve. The AR pillar — no drafter, one process per arm, 200
+tokens at `temperature=0`, first request discarded — reproduces to **0.08 %**; the production path with
+the DFlash2 drafter does not (last section).
+
+## Where this started
+
+**88.76 ms/token = 11.27 tokens/s** (16 Nov 2026, 20:53): 2× MI50, 48 GB RAM (6× 8 GB @ 2133, 33.65 GiB
+pinned), model over NVMe, context 4096, `MAYA_GLM_NO_MTP=1`, 20 CPU-lane threads, VRAM hit 81.31 %,
+6.12 disk reads/token, CPU lane 45.19 experts/token in 33.09 ms.
+
+Ten days later the same box measured **51.1 ms/token = 19.6 t/s** (d173). That is +73 %, but it is **not**
+an engine gain: context 32768, MTP on (77–82 % acceptance), 48.21 GiB pinned. A142: an old comparison
+without its configuration line is a configuration delta, not an engine delta.
+
+Between the two ends: 2 → 3 cards, 48 → 256 GB RDIMM, NVMe → RAM disk, ctx 4096 → 32768, no drafting →
+DFlash2, VRAM hit 81.31 → 97.5/98.1 % (A387), disk reads 6.12 → 0.10/token, CPU lane 45.19 → 21.95
+experts/token in 14.70 ms (d173).
+
+## The timeline
+
+`Delta` is against the line above **unless** the source names another reference.
+
+| Date | ms/token | t/s | Delta | Lever | Bit / KL | Source |
+|---|---:|---:|---:|---|---|---|
+| 16 Nov | 88.76 | 11.27 | — | start: 2 cards, 48 GB, NVMe, ctx 4096, no MTP | not measured | FINDINGS-d173 §5, A142 |
+| 27 Nov | 51.1 | 19.6 | +73 % vs start = configuration delta | Maya 1.1.83 gfx906, ctx 32768, MTP on, DPM high | not measured | d173 |
+| 27 Nov | 36.57 | 27.4 | −25.5 % vs 49.06 ref | CPU lane as **one** pool, 16 threads; 0.511 → 0.287 ms/expert | not measured | d177 |
+| 28 Nov | 33.54 | 29.8 | −4.7 % vs 35.21/34.89; −8.3 % vs d177 | `MAYA_GLM_DEFER_CPU=2` | KL 0.000299 (lossy, floor 0.000205) | d183 |
+| 28 Nov | 33.30 | 30.0 | reproduces d183 to 0.7 % | lane 16 confirmed (14: +30.0 %, 18: +1.7 %, 20: +3.3 %) | not measured | d187 |
+| 7 Dec | 31.779 LS AR / 27.474 TP3 AR | 31.5 / 36.4 | TP3 −13.5 % vs layer split | three-way tensor parallel, 6 starts/arm | bit-exact, 30/30 | A267 |
+| 9 Dec | 27.876 → 27.050 | not stated | −3.10 % | `moe_gate_up` SPLIT (see below) | bit-exact, 10/10 | A322 |
+| 10 Dec | 26.873 → 21.667 (clean anchor 20.86) | 47.9 at 20.86 | −5.21 ms, −19.4 % | `PROMOTE=0` under TP3 (refill off) | bit-exact logits | A369, A388 |
+| 10 Dec | 19.72 | 50.7 | — | production layer split + DFlash2 | not applicable (serve path) | A387/A386 |
+| 10 Dec | draft 7.317 → 6.443 | — | −11.9 % draft; round −1.13 ms (−1.5 %) | two rows per warp in 4-column draft GEMVs | text 18/18 byte-identical | A565 |
+
+The step change that week is hardware: A200, "two layer stations instead of three: +30.4 %, the third
+card stays". d216 (29 Nov) changed nothing: KL 0.000000, md5-identical, lever closed. The read-only posts
+in the same window changed no decode number: d184 priced the dense mixer at 33.1 % of a 5,504-token chunk
+(16.2 TFLOPS) and d185 put attention at 2.21 s of a 4.9 s budget with no tensor cores on gfx906; d197's
+prefetch lost +58.2 % and is in the table below.
+
+## The chain links, before and after
+
+### Before: the 15 decode atoms
+
+rocprof on the production binary, 20 tokens, wall **29.2 ms**, **17,025 dispatches** (d199, quoted
+verbatim from `KETTENGLIEDER-MAYA-GLM.md` §14). Sums are over both cards; `% wall` adds to 162 % because
+both cards and their overlap are included. Card 1 sets the wall (25.6 ms, 88 % busy), card 2 is at
+22.7 ms (77 %).
+
+| # | Atom (kernel) | K1 ms | K2 ms | Sum | % wall | Bound by |
+|---|---|---:|---:|---:|---:|---|
+| 1 | `mv_kernel_t<14>` (all `*_mv`) | 11.66 | 9.99 | 21.65 | 74 | bandwidth (reads all weights) |
+| 2 | `moe_gate_up_kernel<22,16>` | 4.40 | 4.02 | 8.42 | 29 | compute + bytes |
+| 3 | `moe_down_kernel<18,4>` | 1.34 | 1.24 | 2.58 | 9 | compute + bytes |
+| 4 | `hc3_kernel` | 1.25 | 0.83 | 2.09 | 7 | launch/latency |
+| 5 | `headwise_gemv` | 0.84 | 1.01 | 1.85 | 6 | latency |
+| 6 | `moe_route` | 0.94 | 0.89 | 1.84 | 6 | latency, barrier behind it |
+| 7 | `mla_split` | 0.74 | 0.86 | 1.61 | 6 | latency (split + combine) |
+| 8 | `kda_prep` | 0.85 | 0.58 | 1.44 | 5 | latency |
+| 9 | `copyBuffer` | 0.65 | 0.25 | 0.90 | 3 | DMA |
+| 10 | `moe_down<21,4>` | 0.43 | 0.36 | 0.78 | 3 | compute |
+| 11 | `kda_rec` | 0.44 | 0.32 | 0.76 | 3 | latency |
+| 12 | `moe_cpu_wait_streams` | 0.34 | 0.20 | 0.55 | 2 | CPU lane |
+| 13 | `gate_up<11>` (draft) | — | 0.55 | 0.55 | 2 | compute |
+| 14 | `moe_fetch` (PCIe) | 0.40 | 0.12 | 0.52 | 2 | PCIe |
+| 15 | Sum of top 15 | | | 47.39 | 162 | — |
+| — | kernel-free | 3.6 | 6.5 | — | 12/22 | waiting (the only true idle) |
+
+Atoms 4–11 are 9.5 ms (5.9 ms on K1) and latency-bound: no gain in fewer instructions there, only in
+fewer starts and barriers.
+
+### After: what we changed, in chain order
+
+| Chain link | File:line (our kernel) | Our lever | Before → after | Gain | Bit / KL | Source |
+|---|---|---|---|---|---|---|
+| `mv_kernel_t<14>` | `glm_fast.cu` (d180 names `:6242` for `<8>`) | none adopted here; callers run at util 0.12–0.15 (117–150 GB/s) | — | 0 | not measured | d200 §14b |
+| `moe_gate_up` | `glm_fast.cu:5728` | **SPLIT**: drop the dead `ei == k` branch; 128/44/13 → 61/0/0 VGPR/priv/spill, 1 → 2 blocks/CU | 27.920 → 27.056 ms/token | −0.845 ms (−3.10 %) | bit-exact, 10/10 | A322 |
+| `moe_gate_up`, literal `MINWAVES=4` | same kernel | 64 VGPR / 336 B spill, 2 blocks/CU | 27.474 → 27.999 ms at TP3 | **+1.78 % (6/6, worse)** — the spill costs more than the second block buys; layer split −1.46 % (4/4) | bit-exact | A257, A267 |
+| `moe_down<21>` | `glm_fast.cu` (line not measured) | `NR=2`: 4th wave (77 → 64 VGPR), +33 % instructions/row | 118.94 → 122.30/123.49 µs | −3.2/−3.6 % (worse) | bit-exact | A317 |
+| `hc3` | `fused_gr.cu:2176-2210`, `hc3_block` | load overlap; 1342 → 1329 instr, 0 spill | 18.40 → 16.80 µs/call, 90 calls/token | −1.60 µs (−8.7 %) | bit-exact | A172/A173 |
+| `headwise_gemv` | `glm_fast.cu` (line not measured) | K compile-time constant; all row loads before the first reduction | 1.85 ms atom; −41 µs/layer | −0.9…−1.1 ms/token, **calculated only** | not measured | d219 |
+| `moe_route` | `glm_fast.cu` (`route<<<1,dim3(32,8)>>>`) | none adopted; a 16 KiB host copy behind `s_cpu != 0` costs 7.4 µs of 40.4 | 40.4 µs/call | 0 | not measured | A175 |
+| `copyBuffer` | `glm_fast_path.cu:7623` (`defer_post`) | fold the 32-byte D2D copy into `hc3` | 42.6 copies/token × 3.68 µs = 0.164 ms | −0.157 ms/token, **expected only** | bit-identical timeline model | A173 |
+| `kda_rec` / `mla_split` / `kda_prep` | `glm_batch.cu:394` (kda_rec) | none adopted | — | 0 | not measured | d185 |
+| `moe_cpu_wait_streams` | `glm_fast.cu:5539` | grid 8×512 / 16×256 | SYNTH −10.6 %, pillar **+0.061 %** | 0 | not measured | A367 |
+| draft `gate_up<11>` | `glm_fast.cu:7042-7120` | two rows per warp at four columns (`<T,4,2>`) | 288.18 → 287.44 µs | −0.74 µs (R-independent) | bit-exact, 90/90 | A565 |
+| `moe_fetch` | `glm_fast_path.cu:6887` (`bg_n = tp_on() ? 0 : 8`) | `PROMOTE=0` under TP3 | 26.873 → 21.667 ms/token | −5.21 ms (−19.4 %) | bit-exact logits | A369 |
+
+Four changes sit outside the 15 atoms but in the same token path:
+
+| Link | File:line | Lever | Before → after | Gain | Bit / KL | Source |
+|---|---|---|---|---|---|---|
+| CPU lane | `glm_fast_path.cu:4045-4046` | one shared pool, 16 threads instead of 10 per split part | 0.511 → 0.287 ms/expert; 49.06 → 36.57 ms | −25.5 % | not measured | d177 |
+| Deferred CPU expert | `glm_fast_path.cu:7575-7588` (`LOSSY`) | `DEFER_CPU=2` | 35.21/34.89 → 33.54 ms | −4.7 % | KL 0.000299 | d183 |
+| Reduction | `native_mmvq.cu`, `wave32_on_64.h` | 5-stage DPP butterfly instead of `__shfl_xor` | 1230.6 → 622.2 ns | −49 % | not measured | A233 |
+| Pick list | `glm_fast.cu` (down kernel) | two column groups (`S=2`) | see correction below | k=2 −49 %, k=4 −36 % | bit-identical, 27/27 | A316/A477 |
+
+**Pick-list correction.** The often-quoted "38.98 → 19.74 µs" is the **k=2** arm; **k=4** is
+50.47/50.01/49.82 → 32.30/31.82/32.69 µs (A316). The bandwidth "278 → 548 GB/s" we published with it is
+**withdrawn (revoked)**: it was wrong, not merely imprecise. The denominator was the 8-expert pool
+instead of 2.70 MB, so it was 4.0× too high. Corrected: **67.7 → 136.2 GB/s** (k=4: 167.4, k=8: 170.6)
+(A477). k=8 does not fire at all: **0.0 %**, not +0.1 %.
+
+The draft body was December's largest single win. SYNTH per shape (A504): `attn_conv` 38.32 → 19.74 µs,
+`o` 79.26 → 46.46, `down Q4_K` 219.50 → 153.66, `fc` 355.56 → 249.24. At the engine the per-shape table
+**lost** (+102 µs/round); only the flat R2 form was adopted (`MAYA_GLM_MV_ROWS_FORM=1`): draft
+−0.87 ms/round (−11.9 %) under TP3, −1.12 ms (−14.0 %) under the layer split, text 18/18 byte-identical.
+The 59 % of the SYNTH gain that never reaches the wall is a named open gap in A565.
+
+## The TP3 construction site
+
+3-way tensor parallel, every card holds all 45 layers (`[0,45)`), 90 collectives per token. Faster than
+the layer split on AR, slower with the drafter.
+
+| Measurement | Value | Source |
+|---|---|---|
+| TP3 AR today | **20.86 ms/token = 47.9 t/s**; 4.49 RAM fetches/token | A388; A354 26.68; A267 27.474 |
+| TP3 AR at the 27.474 anchor | 98.11 % VRAM hit, **6.02 fetches/token ≈ 5.2 ms** — *not* the 20.86 arm | A267 |
+| TP3 + DFlash2 today | **31.47 (WINR) / 33.95 (WINC) ms/token** | A388 |
+| Draft round costs | **+10.6…+13.1 ms/token** | A388 |
+| Line price of a verify row | **10.7–12.4 ms** (goal ≤ 14) | A556 |
+| Round fit | 21.83 ms fixed + **12.44 ms/row** (A397: 28.43 + 10.68); 2.45–2.74 tokens/round | A556 |
+| Collectives | 2.75–3.30 ms of a 74 ms window = 3.8–4.4 % | A556 |
+
+Three brakes, all measured:
+
+1. **The TP3 window does not stagger.** `c(3) = 3.40` rows instead of 1.78; 89.6 % of the round is the
+   verify window and 31 % of its work is discarded. A556: the layer-split stagger (`win_pipe`) is not
+   transferable — it overlaps the **CPU-lane answer**, which TP3 does not have (`!tp_on()`, `mplan_ptr`).
+   Staggering is a second model pass: **+22.95 ms/round (+9.4 ms/token)**; the cheapest form is
+   −0.94 ms/token in the best case, a net loss with the production fit.
+2. **The 3-rank draft head split costs acceptance.** Round −0.86 ms (−12.1 %), but acceptance
+   1.410 → 1.211 tokens/round (−14.1 %) and the token **+4.1 % (50.11 → 52.16 ms)** (A494). The
+   bit-exact row-slicing variant cut the head atom 1.670 → 0.855 ms (−49.1 %) and moved the token only
+   +0.16/+0.37 ms, inside the single-process spread — also no gain.
+3. **The draft phase on idle members is not viable.** Head rows split across two cards: the draft
+   arithmetic ran, the trunk died with `the engine's numbers went non-finite after 2 tokens (glm router:
+   layer 3 …)`, 3/3, while production answered normally in the same window (A382).
+
+The gap to AR is not the line price. It sits in the fixed part — 21.8–28.4 ms per window, the weight read
+of 45 layers — and in acceptance. A556: no line or window rebuild closes it. The instrument, adopted and
+in production, is the `WIN_PROF` epilogue for `window_tp` (`glm_tp.cu:930-942,970,992,1069,1089-1107`,
+`glm_window.cu:2037-2077`); +3.5 ms/window, off by default.
+
+**A projection, not a measurement.** With the layer-split window cost (`c(T) = 1.78`) the round would be
+37.13 ms → **60.2 t/s on prose, 72.4 t/s on refactor/code** (FENSTER-BUDGET, anchor 20.86 ms, acceptance
+0.617/0.845). None of that has been measured.
+
+### What more VRAM headroom buys
+
+Fetches are the price, at 0.80–0.84 ms each inside a process (A389):
+
+| Usable expert pool | VRAM hit | Fetches/token | Cost | Source |
+|---|---:|---:|---:|---|
+| 96 → 70 GB | 98.07 → 92.3 % | — | **1.98 ms** | A389 |
+| 60 GB | not stated | 2.40 | **2.06 ms** | A091 |
+| 30 GB | not stated | 11.12 | **10.85 ms** | A389 |
+| 28 GB | 8208 slots | 13.77 | **21.72 ms** | A389 |
+
+The curve is linear in fetches, not in bytes. That is why the next step is slot policy, not another card.
+
+## The hardware
+
+| Component | What is in the box |
+|---|---|
+| Mainboard | ASUS X99-A; 16 + 16 + 8 = **40 lanes**, exactly the CPU's budget |
+| CPU | Intel Xeon E5-2673 v4, Broadwell-EP; the archive counts **20 physical cores** (AVX2, no AVX-512) |
+| RAM | 256 GB RDIMM DDR4-2400 (2400T; BIOS default 2400). Intermediate state: 128 GB = 4× 32 GB Micron 36ASF4G72PZ-2G3D1 @ 2133, ECC ce/ue = 0 (epoch 16, 25 Nov) |
+| GPUs | 3× AMD Instinct MI50 32 GB, `gfx906`, wave64, 60 CUs, 4 MB L2 |
+| Split | layer split **15/15/15**; the start line records `SPLIT="15,30"`, A267 records `VRAM 10286 (3 Stages)`, A435 measures 15/15/15 as the best of five placements |
+| Power | 150 W board cap per card, DPM `high`; `sclk` 1143–1725 MHz (`POWER.md`: 1143–1606 under the cap) |
+| GPU link | **no P2P**: BAR0 16 GiB against 32 GiB VRAM, no Resizable-BAR, `hipDeviceCanAccessPeer` = 0, no KFD P2P; the collective runs over a host DDR4 ring with `SCOPE_SYSTEM` loads/stores |
+| PCIe | 12.7 GB/s measured; prefill copy lane 11.8 GB/s (91 % of PCIe 3.0 x16) |
+| Storage | one NVMe for the pack; the active pack on a RAM disk. Cache fill 1.9 s vs 18.8–19.6 s, **decode unchanged** (epoch 16) |
+| Software | Linux 6.8.0-151-generic, ROCm 7.2.4, AMD Clang; `-DMAYA_ENABLE_CUDA=OFF -DMAYA_ENABLE_HIP=ON -DCMAKE_HIP_ARCHITECTURES=gfx906` |
+
+What the hardware forbids: **wave64 without matrix cores** — Vega 20 has no MFMA, the only useful dot is
+`v_dot2_f32_f16`, and there is no FP8/FP4, so a shape that is one MMA elsewhere is a hand-laid lane
+pattern here. **775 GB/s, not 1000** — a 512 MiB read measured 753–763 GB/s; gate/up runs at 203 GB/s,
+down at 171 GB/s at k=8, 22–45 % of the roof, latency-bound. **No P2P copies** — cross-device traffic
+takes the host path: 90 host round-trips per token, 1.318 ms (A333). **150 W** — `sclk` moves between
+925 and 1485 MHz with no relation to token time; the clock is a covariate to report, not a gate.
+
+## What did not work
+
+| Idea | Measured effect | Why it failed | Source |
+|---|---|---|---|
+| `NR=2` rows/block in the down kernel | 118.94 → 122.30/123.49 µs = **−3.2/−3.6 %** | buys a 4th wave (77 → 64 VGPR), pays +33 % instructions/row (342 vs 257) | A317 |
+| `NR=4` plus a VGPR cap for a 5th wave | **+104 %** (37.7 → 77.0 µs), +237 % at k=8 | the cap is scratch traffic in a `wait_global` kernel: 64 B spill, 41 fill/spill ops | A318 |
+| Width policy per text type (prose spec=2, code spec=4) | prose **+0.74/+1.80 ms, 0/6**; code ±0.00 | the expected −2…−4 ms has the opposite sign; `kWinMax-1 = 3` already binds | A392 |
+| 3-rank draft head split | round −0.86 ms (−12.1 %), acceptance **−14.1 %**, token **+4.1 %** | each rank's GEMV rounds differently; the drafts are no longer bit-identical | A494 |
+| 2-way draft head split under TP3 | head −1.44…−1.67 ms/round, engine dead | trunk `non-finite` after 2 tokens, 3/3 | A382 |
+| Staggering the TP3 window | **+22.95 ms/round** (+9.4 ms/token) | no queued row work and no CPU-lane answer under TP3; `stagger_now` hard false (`glm_tp.cu:920`) | A556/A388 |
+| fp64 / Neumaier host all-reduce | KL 6.8361e-1 → 6.7988e-1 (−0.55 %) | the summation form is not the TP3 divergence; fp32 stayed | A312 |
+| Overlapping the collective | slope **1.00**; +2.485 ms for +27.6 µs/collective | collective time lies 1:1 in the path; the next kernel is the sum's first reader | A390 |
+| Drafter under TP3 as it stands | **+8.510 ms/token = +41.4 %**; break-even 3.53 vs 2.50 tokens/round | a verify row costs 19.39 ms against a 20.86 ms AR token; 100 % acceptance still gives 21.56 | A391 |
+| Seven ready switches, one A/B | control 22.320 ms, spread 9.99 %; best −3.21 % with signs −,−,+,−; `CPU_CONCURRENT=0` **+1.73 %** | nothing outside the control spread; no default changed | A393 |
+| A −20.6 % kernel in the wrong engine | E2E **+0.39/+0.14 %** | `ds4_iq.cu` is not linked into the GLM engine `maya`; live is `glmf::mv_kernel_t` → `row_dot` | A424 |
+| One layer off card 2 (15/15/15 → 15/16/14) | AR **+0.085/+0.413 %**, prefill +0.70/+1.33 % | the wall moved to CUDA1, not CUDA2; every shift away from 15/15/15 is worse | A435 |
+| RAM-tier / "disk path off" | 37.10 → 36.79 ms (**0.31 ms, inside the 36.3–39.0 spread**) | bit-identical md5 with ~333 disk reads/card removed. **We cited this as a gain; it is not one** — a citation error, not a lever | A311 |
+
+## The measurement rule that made the small gains visible
+
+On the production path the engine is not deterministic. **80 identical requests** at `temperature=0`
+produced **62 different answer texts**. Time follows the text, not the clock: within one text hash
+**~1 %** (1.1 %, 0.9 %, 1.2 % on three sequences), across text hashes **17.28 %** (19.12–22.68 ms/token,
+bimodal ~19.6 / ~21.9), while the AR pillar sits at **0.08 %**. Excluded: `mclk` constant at 1000 MHz,
+`sclk` 925–1485 MHz with no relation to token time, `disk_ms` 0, `cpu_ms` r = −0.12, `ram_fetch`
+r = −0.33, VRAM hit 99 %. Nothing logged explains the split except the answer text.
+
+The rule: **an A/B on the production path is valid only when both arms produced the same `text_md5`;
+otherwise "not comparable (trajectory)", no number.** The AR pillar may be measured without the gate.
+A506 later localised most of the spread to `MAYA_GLM_DEFER_CPU=2`, whose code calls itself `LOSSY`
+(`glm_fast_path.cu:7575-7588`).
+
+The second rule is about scale: **a failure in the assembly is not a failure of each component.** A
+microbench win is a filter, not a decision. Grouped LDS reads in `moe_gate_up` were −26.77 % in the
+microbench (258.47 → 189.28 µs) and **+4.04 %** at the model (37.344 → 38.854 ms/token) at identical hit
+rate and acceptance: standalone the kernel has nothing else to do, in the chain it takes overlap away
+from its neighbours (A188, d223). The reverse holds too — A565's per-shape table won in SYNTH and lost
++102 µs/round in the engine. Both directions are why every number here carries a post ID and a path:
+AR pillar, engine, or SYNTH.
+
+## CPU lane vs PCIe stream per expert: the crossover (A034, 11 Dec)
+
+The CPU lane is chosen by two scalars — an expert costs `0.33` ms on the host and `0.70` ms over PCIe —
+and that pair says nothing about **how many rows** an expert has to compute. A034 measured the whole
+curve on one real expert (layer 3, IQ2_S gate/up + IQ3_S down, 8,978,432 B) with the engine's own pieces:
+`native_gu_rows_split` / `native_down_rows_split` on 16 threads against `moe_experts_multi` (types 22/21)
+behind a measured H2D of the blob. µs, median, transfer and merge included:
+
+| M rows | CPU lane | PCIe+GPU, 06:00.0 (12.9 GB/s) | PCIe+GPU, 09:00.0 (6.5 GB/s) | GPU kernels alone |
+|---:|---:|---:|---:|---:|
+| 1 | 331.8 | 859.8 | 1560.7 | 106.8 |
+| 4 | 598.0 | 1051.6 | 1773.2 | 300.9 |
+| 8 | 1143.5 | 1312.4 | 2013.7 | 562.0 |
+| 16 | 2205.8 | 1845.0 | 2540.9 | 1088.6 |
+| 32 | 4498.2 | 2908.5 | 3604.9 | 2093.7 |
+| 64 | 8953.7 | 4989.4 | 5759.9 | 4170.1 |
+| 128 | 17928.3 | 8982.3 | 9647.6 | 8290.6 |
+
+Two readings, both from the same table:
+
+1. **The GPU kernels alone beat the CPU lane at every M** (106.8 vs 331.8 µs at M=1) and the CPU's whole
+   advantage is the transfer it does not pay. Crossover at **M ≈ 10.6** on a 12.9 GB/s card and
+   **M ≈ 20.4** on the 6.5 GB/s one; at M=128 the CPU lane costs 2.00× / 1.86×.
+2. The per-row slope decides the prefill router, which already uses one: `glm_prefill.cu:3658` prices an
+   expert at `2.0*cpu_c_ms + row_ms*rows`. `row_ms` starts at `0.05` ms (`:907`) and the measurement says
+   **0.140 ms/row** (16 threads) — at 32 rows/expert the model estimates 2.26 ms where 5.15 ms are real.
+
+The card difference is the rig, not a bug: the chain to `09:00.0` hangs off root port `01.0` at
+**8.0 GT/s ×8** while `03:00.0`/`06:00.0` sit behind 16 GT/s ×16 bridges (`lspci -vv`), reproducible over
+9…512 MiB pinned and pageable. The engine's own calibration already carries it (`glm-cpu-cal.txt`, layer 3:
+0.706 ms vs 1.403 ms). Raw data: the A034 report and its `raw/{cpu16,gpu_fast,gpu_slow,copyrate}.log`. Follow-up filed as A593.
+
+## The crossover as a closed model, and the real routing histogram (A027, 11 Dec)
+
+A034 tabulated the curve; A027 turns it into a two-parameter model and applies it to the routing
+the engine actually produces. Calibrated only on the A034 points (no new hardware run):
+
+```
+cpu lane    T = max( bytes/27.06 GB/s , 140.04 us/row )                     (P_eff 359.5 GFLOPS)
+gpu today   T = bytes/BW_link + launch + 44.8 us + M x 64.42 us/row         (per-token kernel)
+gpu batched T = bytes/BW_link + launch + max( bytes/181 GB/s , M x 50.34/P ) (ESTIMATED, P swept)
+```
+Residuals against all eight measured points: cpu 6.4 %, gpu 1.7 % (12.9 GB/s) and 2.4 % (6.5 GB/s)
+for M >= 4; at M = 2 the cpu branch is 28.9 % low (16-thread row split, named, not fitted away).
+Crossover solved per shape and per link, in rows per expert:
+
+| expert shape | today 12.9 / 6.5 GB/s | batched (EST) 12.9 / 6.5 |
+|---|---:|---:|
+| IQ2_S+IQ3_S (the measured one) | 10.56 / 19.83 | 5.73 / 11.05 |
+| IQ3_S+IQ3_S, same dims | 14.42 / 27.32 | 6.84 / 13.22 |
+| Q4_K_M, same dims | 31.54 / 60.51 | 9.47 / 18.41 |
+| IQ2_S, width 1536 | 11.01 / 20.35 | 5.87 / 11.23 |
+
+The batched arm stops moving at ~6 TFLOPS: above that the crossover is transfer-bound (49.6 us
+weight read at the measured 181 GB/s plus the H2D), so the estimate is robust in its one free
+parameter. Against the real histogram (85 CPU-tier chunk lines from the production logs, means of
+1.13…8.04 rows per expert, 2.29 % of routed rows) the engine's own lane counters read 0.953 ms per
+expert, today's GPU path 1.131 ms on 12.9 GB/s and 1.832 ms on 6.5 GB/s, the batched estimate
+0.805 ms: moving the tier onto today's GPU path would cost 19 % lane time, the batched arm would
+save 15.5 %. Caveat: these are lane milliseconds, not wall — the lane runs beside the GPU and the
+overlap is not measured. Code, output and the per-atom decomposition: the A027 report.
