@@ -77,6 +77,8 @@ window curve is flat from T=3 to T=6 (40.6 → 41.6 ms, +0.02 rows per row) whil
 | More rows per block in the down kernel (`NR=2`) | 118.94 → 122.30/123.49 µs (−3.2/−3.6 %) | buys a 4th wave (77 → 64 VGPR), pays +33 % instructions per row | A317 |
 | LDS staging of the weights; 16-byte aligned loads; several blocks in flight | each slower, measured, reverted | the quantised matvec here is issue/latency-bound, not load-width-bound | cheat sheet |
 | EXL3 weights on gfx906 | ns/weight **2.50** against the 0.63 gate; −7.4 % on the dot product | not competitive on this card, and the quality at equal bit rate is the same (KL 0.0323 IQ4_K_M against 0.0807 EXL3, top-1 89.2 % against 83.1 %) — the bit-rate advantage disappears | A217, A215, A216 |
+| The TP3 verify window as a speed lever, at `spec` 3/4/8/16 | **+43.0 %** first measurement per process (30.798 against 21.539 ms/token), medians 29.296/31.021/43.704/45.389 against 20.832 | the narrowest window is the cheapest and still loses: fetches/token grow with the column count (8.3 → 13.2 against 4.5) | A403, A388 |
+| `MAYA_GLM_TP_ONEK` (one-kernel collective) in the window | not measurable in this tree (no such switch); at the AR anchor −0.0142 / −0.0271 ms/token | what it removes is 99.5 % hidden at the anchor; the window has ~38 collectives per token, so ≤0.16 ms/token | A377, A383, A403 |
 
 ### Not a switch — source changes that are in the binary
 

@@ -207,6 +207,8 @@ takes the host path: 90 host round-trips per token, 1.318 ms (A333). **150 W** �
 | A −20.6 % kernel in the wrong engine | E2E **+0.39/+0.14 %** | `ds4_iq.cu` is not linked into the GLM engine `maya`; live is `glmf::mv_kernel_t` → `row_dot` | A424 |
 | One layer off card 2 (15/15/15 → 15/16/14) | AR **+0.085/+0.413 %**, prefill +0.70/+1.33 % | the wall moved to CUDA1, not CUDA2; every shift away from 15/15/15 is worse | A435 |
 | RAM-tier / "disk path off" | 37.10 → 36.79 ms (**0.31 ms, inside the 36.3–39.0 spread**) | bit-identical md5 with ~333 disk reads/card removed. **We cited this as a gain; it is not one** — a citation error, not a lever | A311 |
+| The TP3 verify window at **any** width (`spec` 3/4/8/16) | **+43.0 %** first measurement per process (30.798 against 21.539 ms/token, one binary), medians 29.296 / 31.021 / 43.704 / 45.389 against 20.832 | fetches/token rise with the column count (8.3 / 6.1 / 11.4 / 13.2 against 4.5 in the AR path) and the pool (9313–9340 of 9534 slots) does not hold the round's experts; a verify row costs 19.4 ms against a 20.9 ms AR token | A403, A388 |
+| The one-kernel TP collective (`MAYA_GLM_TP_ONEK`) inside the window | not measurable here (the switch does not exist in this tree); at the TP3 AR anchor **−0.0142 / −0.0271 ms/token** | the host round it removes is 99.5 % hidden at the anchor, and the window carries ~38 collectives per token against 90 (90 per round for 2.38 tokens), so its ceiling is ≤0.16 ms/token — computed, not measured | A377, A383, A403 |
 
 ## The measurement rule that made the small gains visible
 
