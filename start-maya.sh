@@ -43,6 +43,7 @@ export MAYA_RAMDISK="$RAMDISK"      # export it: the engine and the gate read th
 # ============================ CONFIG - everything measurable is here ============================
 HOST="${HOST:-0.0.0.0}"
 PORT="${PORT:-8080}"
+PARALLEL="${PARALLEL:-${MAYA_GLM_SEQS-}}"   # A551 (2026-12-11): conversations at once (engine --parallel n); empty = today
 
 PACK="$MODEL_PACK"
 if [ "$RAMDISK" = "1" ] && [ -f "$RAMDISK_PACK/index.txt" ]; then
@@ -150,22 +151,27 @@ PREFILL_SUB=1024
 WARM_PROMPT=1
 SLOT_KEEP=0
 VRAM_EVICT=least
-SLOT_DIR="$RUN_DIR/slots"
+# A551 (2026-12-11): MAYA_INSTANCE=n starts a SEPARATE instance (own lock, config, logs, slot dir) so
+# several one-card instances can run side by side; unset = production behaviour, unchanged.
+INST="${MAYA_INSTANCE:-0}"
+case "$INST" in ''|*[!0-9]*) echo "[maya] ABORT: MAYA_INSTANCE must be a number" >&2; exit 2;; esac
+ISUF=""; [ "$INST" != 0 ] && ISUF="-$INST"
+SLOT_DIR="$RUN_DIR$ISUF/slots"
 # ==============================================================================================
 
 E="$ENGINE_DIR"
-NLOG="$E/maya-current.log"
-SLOG="$E/host-serve.log"
+NLOG="$E/maya-current$ISUF.log"
+SLOG="$E/host-serve$ISUF.log"
 # DPM high, pinned at every start (A198): without it the cards drop to "auto" after a reboot and every
 # measurement silently moves.
 for _f in /sys/class/drm/card*/device/power_dpm_force_performance_level; do
   [ -e "$_f" ] || continue; echo high > "$_f" 2>/dev/null
 done
 
-LOCK=/run/maya-serve.lock
+LOCK=/run/maya-serve$ISUF.lock
 EXPECT_SLOTS="${MAYA_EXPECT_SLOTS:-12288}"
 MAX_VRAM_MIB="${MAYA_MAX_VRAM_USED_MIB:-2500}"
-GEN="$RUN_DIR"
+GEN="$RUN_DIR$ISUF"
 CFG="$GEN/cfg-generated.json"
 
 MODE=start
@@ -177,7 +183,13 @@ esac
 
 log()  { echo "[maya] $*"; }
 fail() { echo "[maya] ABORT: $*" >&2; exit 2; }
-maya_pids()   { pgrep -af "[b]uild-gfx906/maya --serve|[s]erve/server.py --engine maya" || true; }
+maya_pids()   {
+  if [ "$INST" = 0 ]; then
+    pgrep -af "[b]uild-gfx906/maya --serve|[s]erve/server.py --engine maya" || true
+  else
+    pgrep -af "[s]erve/server.py --engine maya --config $GEN/cfg-generated.json" || true
+  fi
+}
 other_pids()  { [ -n "${OTHER_ENGINE_PATTERN:-}" ] && pgrep -af "$OTHER_ENGINE_PATTERN" || true; }
 
 # ---------- generate the config ---------------------------------------------------------------
@@ -193,7 +205,7 @@ args = ["--glm-pack", "$PACK", "--max-context", "$CTX", "--kv", "$KV",
 opt = {
   "--layer-split": "$SPLIT", "--spec": "$SPEC", "--mtp-max-t": "$MTP_MAX_T",
   "--spec-min-p": "$SPEC_MIN_P",
-  "--dflash": "$DFLASH", "--glm-ram-slack": "$RAM_SLACK",
+  "--dflash": "$DFLASH", "--glm-ram-slack": "$RAM_SLACK", "--parallel": "$PARALLEL",
   "--vram-reserve-mib": "$VRAM_RESERVE_MIB", "--kv-resident": "$KV_RESIDENT",
   "--expert-profile": "$EXPERT_PROFILE",
 }

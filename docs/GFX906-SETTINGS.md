@@ -162,3 +162,19 @@ holds is the negative result: **adding a card did not raise prefill** in our run
 time sits in bytes per token and in the expert fetching, not in the number of stages. The honest state
 is that the long-context prefill decomposition is **not measured yet** (part of A579).
 
+
+---
+
+## 2. Capability knobs added without moving a default (A551, 11 Dec)
+
+Two switches exist only so that a measurement arm can reach a state the script previously could not
+express. Neither changes what `./start-maya.sh` does when it is run as before.
+
+| Setting | Value | What it does | Measured | Work item |
+|---|---|---|---|---|
+| `PARALLEL` | empty (unset) | passes engine `--parallel n` (= `MAYA_GLM_SEQS`); empty is today's serial serve | with `--parallel 3` one sharded instance ran three agent conversations at 15.35 tok/s engine rate against 33.42 tok/s at one stream; the drafter is not used at >1 conversation | A551 |
+| `MAYA_INSTANCE` | `0` | `n>0` gives that instance its own lock file, run dir, config, logs and slot dir, so several one-card instances can run side by side | three one-card instances: 31.3 GB VRAM each (21.19 GB expert pool + 10.10 GB dense/KV/drafter), 26-30 GB RAM tier, 2.03 tok/s system throughput at three concurrent agent requests against 7.32 tok/s for the sharded instance | A551 |
+
+Both are documented as rejections of the *layout* they were built to test, not as recommended
+settings: one instance per card measured **slower** than one sharded instance under agent load at
+three concurrent requests (see `GFX906-ROADMAP.md`, A551).

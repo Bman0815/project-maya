@@ -293,3 +293,46 @@ expert, today's GPU path 1.131 ms on 12.9 GB/s and 1.832 ms on 6.5 GB/s, the bat
 0.805 ms: moving the tier onto today's GPU path would cost 19 % lane time, the batched arm would
 save 15.5 %. Caveat: these are lane milliseconds, not wall — the lane runs beside the GPU and the
 overlap is not measured. Code, output and the per-atom decomposition: the A027 report.
+
+## One sharded instance vs one instance per card, under agent load (A551, 11 Dec)
+
+The question came from a measurement on two Tesla P40 with llama.cpp and a 35B-A3B Q4_K_M: after 57
+configurations the best system throughput was not one model split over both cards (~40.8 tok/s) but
+two independent instances, one per card (~74 tok/s combined). Our card is 32 GB and our model is
+~110 GB (IQ2_S, 45 layers, 12096 experts), so the same layout can only hold part of the model per
+card — this is the measurement of what that costs.
+
+Workload: `tools/agent_bench.py` (the repository's agent-shaped benchmark), one conversation per bench
+process, identical requests in every arm (`--seed 7 --clients 1 --checks-per-hour 0`, shared system
+prompts of 30k/8k/4k tokens, answers 32-1024 tokens, greedy), 600 s window after 60 s warm-up.
+Arm A: one instance on three cards (`--layer-split 15,30`), started with `--parallel n`.
+Arm B: three instances, one card each, one serve process each, `--parallel 1`, own drafter.
+
+| Arm | instances | concurrent requests | system tok/s | engine rate (median) | p50 / p95 latency | VRAM per instance |
+|---|---|---:|---:|---:|---|---|
+| A1 reference | 1 | 1 | 1.37 (412 tok / 300 s) | 33.42 tok/s | 112.1 / 112.1 s | 96 GB (3 cards) |
+| A3 | 1 | 3 | **7.32** | 15.35 tok/s | **33.8 / 295.1 s** | 96 GB (3 cards) |
+| A6 | 1 | 6 | 1.65 | 0.54 tok/s | 605.4 / 605.7 s | 96 GB (3 cards) |
+| B3 | 3 | 3 | 2.03 | 1.88 tok/s | 109.6 / 474.6 s | **31.3 GB** |
+| B6 | 3 | 6 | **3.30** | 1.77 tok/s | 106.7 / 556.5 s | 31.3 GB |
+
+- At three concurrent agent requests the sharded instance wins by 3.6x in system throughput and 8.2x
+  in the engine's own rate, at 3.2x lower median latency. The instance layout loses because of memory,
+  not because of the split: one card holds a 21.19 GB expert pool and a 26-30 GB RAM tier = 6311 of
+  12096 experts (52 %), 46.9 GB per instance sit in the disk tier, and the instance reads **103
+  experts per token** from it (`vram_hit 0.5825, ram_fetch 46.6, disk 103.1, ms_tok 444.66`) against
+  `vram_hit 0.88-0.95, ram_fetch 2.0-3.6, disk 0.0` on the sharded instance.
+- Three instances pay 3 x 10.10 GB fixed VRAM (dense 6.86 GB + state/KV + drafter 0.72 GB) = 30.30 GB
+  against 10.57 GB in the sharded instance; that is exactly the memory missing from their expert pools.
+- The drafter is **not used** as soon as the engine runs more than one conversation
+  (`src/program/generate.cpp:2621`: "glm dflash: not used with MAYA_GLM_SEQS=%d"), so the sharded
+  instance at 3 streams is an AR-multi measurement (15.35 tok/s) against 33.42 tok/s single-stream.
+  The per-card instances keep their drafter (acceptance 211/293 = 72 %) and are still 8x slower.
+- At six concurrent requests the order turns (3.30 against 1.65 tok/s) — and the cause is measured:
+  six identical 36k prompts arrive at the same moment, none can reuse the prompt cache of the others
+  (`reused 0` in all six records), so the sharded instance spends 583 of 600 s reading 6 x 36k tokens,
+  while each instance reads two streams on one card. The ranking at six is prefill-bound, not settled.
+- Side finding: the sharded instance does not scale with distinct conversations either — 33.42 tok/s
+  at one stream against 15.35 tok/s at three (0.46x), with `vram_hit` falling from 0.93 to 0.88-0.90.
+  An earlier four-session measurement that showed 1.49x (A125) used four **identical** pillar prompts,
+  i.e. shared routes.
