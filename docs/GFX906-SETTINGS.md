@@ -152,7 +152,7 @@ why, because it is the one place where the MI50 box looks clearly worse than a s
 | 6,963-token prompt, 2 chunks of 3,520 | **230 tokens/s** (30.2 s) | d226 |
 | 8.2k prompt, `PREFILL=2048` vs `4096` | 31.05 → **29.46 s** (−5.1 %) | d177 |
 
-So the prefill class of this box is **185–300 tokens/s**, and the chunk size is the switch that moves
+So the prefill class of this box is **185–330 tokens/s** (368 at 131k, see below), and the chunk size is the switch that moves
 it: a chunk costs ~0.8 s of fixed work plus its data, `2048` is the optimum on an agent-typical prompt,
 `1024` loses again to the fixed part.
 
@@ -164,4 +164,31 @@ it: a chunk costs ~0.8 s of fixed work plus its data, `2048` is the optimum on a
 - "the stages run one after another, so the sum is work / bandwidth of one card" — that run reports
   14.3 + 15.2 + 15.1 s of stage time inside 30.2 s of wall time, i.e. the chunks **do** overlap.
 
-The honest state: the long-context prefill decomposition (131K) is **not measured yet** (A579).
+**Long context, measured (2026-12-11, A579).** The same three cards, same binary (`e2e04039`), layer
+split 15/30, one prompt of **131,053 tokens** (the pillar text behind a filler, chat template counted
+by `/tokenize`), 200 new tokens, `temperature=0`, four requests discarded. The two arms decoded the
+**same text** (sha256 `3b93f7488324f58f` in all twelve answers, enforced with the engine's
+`MAYA_GLM_SPEC_FOLLOW`), so the trajectory is out of the comparison:
+
+| Arm | prefill (fresh prompts, cache_n = 0) | decode ms/token (3 measured) | rate |
+|---|---:|---:|---:|
+| production (DFlash2) | 368.8 · 368.1 · 367.5 → **368.1 tokens/s** | 33.402 · **33.641** · 33.686 | **29.7 tok/s** |
+| AR (no drafter) | 367.0 · 366.4 · 366.4 → **366.4 tokens/s** | 45.211 · **45.222** · 45.234 | **22.1 tok/s** |
+
+Two things this settles:
+
+- **Prefill does not get slower with a long prompt; it gets faster.** 368 tokens/s at 131k against
+  the 235–330 tokens/s class above at 8–22k. The engine log says why: `expert cache 96.1–99.1 % hit`
+  — by the second chunk the expert set is warm, and long chunks amortise the per-chunk fixed cost
+  better than a 8k prompt does.
+- **The long context costs both arms almost the same absolute amount**: 19.559 → 33.641 ms
+  (production) and 29.458 → 45.222 ms (AR); both values measured, the difference is not. The KV read
+  grows per *round*, and a production round carries ~2.4 tokens.
+- **The 131k KV costs no extra VRAM**: `glm vram:` reports 0.6 GB free on each card before and after
+  the 131k read — the state is reserved for `--max-context 262144`.
+
+Against a 2× RTX A6000 entry that lists 131k-token prompts at 60.7/50.9/32.1 tokens/s decode and
+1726/1629/1298 tokens/s prefill: at the same context length this rig stands level with the entry's
+**slowest** decode column (29.7 against 32.1) and **3.5× under** its slowest prefill (368 against
+1298). Which three configurations those three columns are is not stated in the entry, so only the
+weakest column is a fair comparison — that is the line to quote, not an average.
