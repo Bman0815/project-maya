@@ -218,6 +218,13 @@ env = {
   # into 4 x 1088 instead of 3 x 1408: 4k 18.03 -> 17.63 s (-2.3 %), 3k -4.7 %, 5k -3.3 %, mean KL
   # 3.4e-3 against the 2e-2 gate. Outside 3072-6144 tokens it is a no-op.
   "MAYA_GLM_PREFILL_MIN_CHUNKS": "${MAYA_GLM_PREFILL_MIN_CHUNKS-4,1024}",
+  # A032 (11.12.): the chunk TIMELINE as JSONL (diagnostic, empty = off). Set it to a directory and every
+  # prefill chunk writes trace-cuda<dev>-chunkNN.jsonl there: id/name/engine/start/end/deps, ms from the
+  # chunk's start - the input the critical-path analyser needs. Measured on a 3,505-token prompt (3 chunks):
+  # max(end) matches the engine's own wall to 0.02 %, and the analysis shows the compute stream is the wall
+  # (in 15/15 MoE layers the last copy landed 1-3 ms BEFORE the layer's compute ended). Costs nothing when
+  # empty: no event is created. See docs/GFX906-PREFILL-TIMELINE.md.
+  "MAYA_GLM_PREFILL_TL": "${MAYA_GLM_PREFILL_TL:-}",
   # A565 (10.12.): two rows per warp in the four-column draft GEMV (<T,4,2> instead of <T,4,4>):
   # draft 7.317 -> 6.443 ms per round (-11.9 %), token -1.13 ms (-1.5 %), text 18/18 byte-identical.
   # =2 is the measured loser (form table at runtime), =1 (the flat form) is the default.
