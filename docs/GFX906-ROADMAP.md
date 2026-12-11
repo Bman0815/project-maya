@@ -390,3 +390,48 @@ Verdict: no switch was adopted — the curve confirms the shared instance as the
 29.59 ms, 98.1 % hit) and gives the architecture question its arithmetic. Follow-ups: the same curve
 with a 60 GB RAM tier at 40 and 30 GB VRAM (does the disk tier or the residency cost the lower half?),
 and the 35 GB knee on a 2.5 GB raster.
+
+## The fixed per-layer post: 316 us was an artefact of two widths (A407, 11 Dec)
+
+A358 defined the row-independent part of a MoE layer as `F = 610.5 - 294.1 = 316.4 us` and derived
+`c(6) = 2.89` from it. **Both the value and the premise are wrong.** The 610.5 us is a TP3 layer budget
+(every card holds all 45 layers at 1/3 width); the 294.1 us is a microbench of the same expert pair at
+**full width on one card**. At 1/3 width a card reads 22.9 MB instead of 68.7 MB per MoE layer and the
+experts cost **133.3 us**, not 294.1. Measured from the engine's own phase table (TP3, 1075 tokens,
+90 collectives a token, 32.39 ms of stream time per card):
+
+| block, per layer | T=1 (us) | T=4 window (us) | scaling for 4 rows |
+|---|---|---|---|
+| collectives (2 a layer, incl. wait for the slowest member) | 205.2 | 72.9 | mark cuts differ |
+| mixer (34 KDA / 11 DSA-MLA) | 173.2 | 422.0 | 2.44x |
+| RAM fetch wait | 89.3 | in routes/mv | - |
+| HC (2 residual reads a layer) | 45.5 | 355.1 | **7.81x** |
+| routing | 36.5 | 261.6 | **7.17x** |
+| router + shared-expert gate/up | 29.1 | - | - |
+| dense FFN (3 layers) | 7.7 | 13.1 | - |
+| **F (everything but the experts)** | **586.5** | **1250.4** | **2.13x** |
+| experts | 133.3 | 336.9 | 2.53x |
+| layer | 719.8 | 1587.3 | 2.21x |
+
+- **F is 586.5 us measured, 497.4 us normalised to the 610.5 us anchor** - not 316.4. The four named
+  groups (mixer 173.2 + collectives 205.2 + routing 36.5 + launch 27.6) are 442.5 us; the rest is the RAM
+  fetch wait 89.3, HC 45.5, router/shared expert 29.1 and dense 7.7 us, none of which the label names.
+- **A358's T=3 probe (758.9 + 316.4 = 1075.3 against a measured 1085.1 us) passed by coincidence:** the
+  too-small expert term and the missing fetch wait cancel almost exactly. A probe that closes is not a
+  proof of the decomposition it probes.
+- **F is not row-independent.** Four rows cost 1250.4 us a layer (2.13x), so per row it falls from 586.5
+  to 312.6 us - amortised, but nowhere near a quarter. HC (7.81x) and routing (7.17x) are **superlinear**:
+  per row they cost 88.8 and 65.4 us against 45.5 and 36.5 at T=1, while mixer (0.61) and the experts
+  (0.63) amortise. A row-count model with a constant F is invalid.
+- **At T=4 the window's largest block is not the expert kernel.** Mixer 18.99 + HC 15.98 + routing 11.77 ms
+  a window are 46.7 ms of the 71.4 ms window (65 %), 21.3 ms/token at 2.19 tokens a window; the experts are
+  15.2 ms a window. The whole verify window is 72.4 ms host wall, 37.80 ms/token at 49.0 % draft acceptance.
+- **The brief's expected effect is 26x too small.** Halving F at T=4 would be 28.1 ms a window = 12.9 ms a
+  token, not 0.5; halving HC alone is 3.65 ms a token.
+- **The driver's collective wait is not addable to the wall.** At T=4 it waits 64.66 ms a window for the
+  members (median 732.8 us a collective); that is the time the GPUs are computing, not extra time. The
+  host sum itself is 1.23 ms a window (13.7 us a collective, A333).
+
+Verdict: no switch adopted - the post is an accounting correction. What changes is the model: F must be
+carried as a function of T (586.5 / 1250.4 us a layer at T=1 / T=4), and the T=4 attack surface is HC and
+routing, not the collective and not the expert kernel.
