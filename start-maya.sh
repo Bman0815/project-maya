@@ -146,7 +146,13 @@ MV_LDS_ACT=1
 
 # Prefill buffers
 PREFILL_MB="${PREFILL_MB:-2048}"      # cap for borrowed buffers; 4608 allows real 16384-token chunks
-PREFILL_SUB=1024
+# A580 (2026-12-11): 2048, not 1024 - one mixer sub-batch per 2048-token chunk. Every dense projection is
+# dequantized once per sub-batch and its weight read once per sub-batch; at 1024 a chunk paid both twice.
+# Measured (layer split 15/30, PREFILL=2048, gate GUELTIG, spread <=0.4 %): 8,222 tok 29,183 -> 27,178 ms
+# (-6.87 %), 21,751 tok 68,988 -> 66,867 ms (-3.07 %, 315.3 -> 325.3 tokens/s). Decode unchanged
+# (AR 29.319/29.342 ms against the 29.458 anchor, same text hash in 2/2 processes). Cost: the prompt path
+# borrows 1,169 -> 1,884 MB, so the pool holds ~86 fewer experts while a prompt runs.
+PREFILL_SUB="${MAYA_GLM_PREFILL_SUB:-2048}"
 WARM_PROMPT=1
 SLOT_KEEP=0
 VRAM_EVICT=least
