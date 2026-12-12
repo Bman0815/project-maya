@@ -236,3 +236,23 @@ Reason for the rejection: the win is at the kernel, but no live path in this tre
 kernel (decode uses `ncol = 1` and never enters it; prefill is copy-lane bound, proven by the
 canary). Whoever re-opens a bf16-heavy path should take `MVC_FTILE = 256` with it — the kernel
 number is there, the engine number is not.
+
+## 6. The draft head split under TP3 (A415, 12 Dec) — measured at the round, not set as a default
+
+| Setting | Value | What it does | Measured | Gate |
+|---|---|---|---|---|
+| `MAYA_GLM_DFLASH_HEAD_SPLIT` | `1` on the arm, **not** in the start script | a DFlash2 draft's head GEMV (154880 x 4096, Q6_K) split over the vocabulary: rows `[0, 77440)` on the drafting member, `[77440, 154880)` on the helper that loads its own copy (a 248 MB `output.weight` half in its arena), each side its own slices' top-k candidates, one merge | draft column of the round 7.215 ms (split off) / 7.268 (helper half loaded, split off) -> 6.671 (split on), medians over 396 rounds each, all three arms with the same 1000 drafts and 602 accepted; window unchanged 79.010 / 79.023 / 78.933; at 0.396 rounds/token that is −0.54 ms/round = −0.21…−0.26 ms/token, and the token itself 33.596 against 33.593 ms/token, the helper-copy arm 33.860 (spread 32.1–38.1, not resolved) | texts bit-identical in all five requests of all three arms (same sha per position) |
+
+Two things this entry exists for:
+
+1. **The engine death of 08 Dec (A382) was not this switch.** That arm tree had an unpinned
+   `glm_window.cu` without the window slice (`Ly.ff`/`Ly.ffd`, A342/A387); with the production file the
+   arm answers, and the trunk no longer goes `non-finite` after 2 tokens.
+2. **It is deliberately NOT in `start-maya.sh`.** Under today's layer-split start the variable is not
+   inert: `head_half_` is on by default there for 3+ parts with a drafter, and this switch decides
+   whether the GGUF head half is also copied and linked (`glm_model.cu:3388-3393`), which switches the
+   window's pick split on as well — that path has never been measured. Set it with the TP3 start, where
+   the helper is the member that idles while the drafter runs.
+
+Raw data: `run/kette/A415/A415/{w1.md, w1/box/}`, box `a415/` (`run.log`, `stats-s0|s1|s2.txt`,
+`ledger.jsonl`, `bench_a415.py`, `run_a415.sh`).

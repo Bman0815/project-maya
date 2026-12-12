@@ -142,9 +142,18 @@ Three brakes, all measured:
    1.410 → 1.211 tokens/round (−14.1 %) and the token **+4.1 % (50.11 → 52.16 ms)** (A494). The
    bit-exact row-slicing variant cut the head atom 1.670 → 0.855 ms (−49.1 %) and moved the token only
    +0.16/+0.37 ms, inside the single-process spread — also no gain.
-3. **The draft phase on idle members is not viable.** Head rows split across two cards: the draft
-   arithmetic ran, the trunk died with `the engine's numbers went non-finite after 2 tokens (glm router:
-   layer 3 …)`, 3/3, while production answered normally in the same window (A382).
+3. **The draft phase on idle members is not viable.** Head rows split across two cards: A382 saw the
+   draft arithmetic run and the trunk die with `the engine's numbers went non-finite after 2 tokens
+   (glm router: layer 3 …)`, 3/3, while production answered normally in the same window. **A415
+   showed the death was not the split**: the arm tree carried an unpinned `glm_window.cu` without the
+   window slice (`Ly.ff`/`Ly.ffd` instead of the model widths, A342/A387). With that one file taken
+   from the production tree, all three arms — split off, helper half loaded but split off, split on —
+   answer, and the three request texts are bit-identical (same sha at every position, same 396 rounds,
+   1000 drafts, 602 accepted). The split itself is real but small: the draft column 7.215 → 6.671 ms
+   per round, the window unchanged at 79.010 / 78.933, so −0.54 ms/round = −0.21…−0.26 ms/token at
+   0.396 rounds/token — not the −1.44…−1.67 ms of 08 Dec, because today's unsplit head atom is 1.70 ms
+   (not 3.91) after the rows-per-warp change. The token is not resolved by it (33.596 against
+   33.593 ms/token, the helper-copy arm 33.860, spread 32.1–38.1).
 
 The gap to AR is not the line price. It sits in the fixed part — 21.8–28.4 ms per window, the weight read
 of 45 layers — and in acceptance. A556: no line or window rebuild closes it. The instrument, adopted and
@@ -198,7 +207,7 @@ takes the host path: 90 host round-trips per token, 1.318 ms (A333). **150 W** �
 | `NR=4` plus a VGPR cap for a 5th wave | **+104 %** (37.7 → 77.0 µs), +237 % at k=8 | the cap is scratch traffic in a `wait_global` kernel: 64 B spill, 41 fill/spill ops | A318 |
 | Width policy per text type (prose spec=2, code spec=4) | prose **+0.74/+1.80 ms, 0/6**; code ±0.00 | the expected −2…−4 ms has the opposite sign; `kWinMax-1 = 3` already binds | A392 |
 | 3-rank draft head split | round −0.86 ms (−12.1 %), acceptance **−14.1 %**, token **+4.1 %** | each rank's GEMV rounds differently; the drafts are no longer bit-identical | A494 |
-| 2-way draft head split under TP3 | head −1.44…−1.67 ms/round, engine dead | trunk `non-finite` after 2 tokens, 3/3 | A382 |
+| 2-way draft head split under TP3 | head atom 1.70 → 1.19/1.06 ms per round; draft column 7.215 → 6.671 ms per round (396 rounds, paired), −0.54 ms/round = −0.21…−0.26 ms/token; token 33.596 against 33.593 ms/token (helper-copy arm 33.860), not resolved | A382's death was not the split: its arm tree's `glm_window.cu` lacked the A342/A387 window slice, so the trunk went non-finite after 2 tokens. With the fixed window all three arms live and the texts are bit-identical — but the head is only 1.70 ms today (rows-per-warp change), so the split cannot reach the −1.44…−1.67 of 08 Dec | A382, A415 |
 | Staggering the TP3 window | **+22.95 ms/round** (+9.4 ms/token) | no queued row work and no CPU-lane answer under TP3; `stagger_now` hard false (`glm_tp.cu:920`) | A556/A388 |
 | fp64 / Neumaier host all-reduce | KL 6.8361e-1 → 6.7988e-1 (−0.55 %) | the summation form is not the TP3 divergence; fp32 stayed | A312 |
 | Overlapping the collective | slope **1.00**; +2.485 ms for +27.6 µs/collective | collective time lies 1:1 in the path; the next kernel is the sum's first reader | A390 |
