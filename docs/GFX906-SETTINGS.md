@@ -289,3 +289,25 @@ block = 19360.
 `/proc/<pid>/environ` reports "off" while the log prints `Q6_K one-column on variant C` 1919 times —
 the log line is the marker, and with it the bench meets the engine's head window (371.65 us against
 346.50-349.10 us, A417) within 6.5-7.3 %.
+
+## 6. TP3 with a drafter: measured, and closed with a bound (11 December, A624/A623)
+
+The question was whether making every known brake disappear *at the same time* would let the DFlash2
+drafter pay for itself under tensor parallel. Two answers, both measured:
+
+**Three of the four brakes were already off.** `PROMOTE=0` is the source default under TP
+(`glm_fast_path.cu:6897`), `MV_ROWS_FORM=1` and `SPEC=4`/`SPEC_MIN_P=0.5`/`DFLASH_MIN=1` come from
+`defaults.env`. The identity arm proves it: default and explicit `PROMOTE=0` count the same RAM fetches
+to the decimal (6.74 / 9.21 / 12.03), produce the same three texts and land 0.18 % apart. The counter
+control `PROMOTE=8` moves the same measurement by **+13.2 %** - the switch works, it is just already
+off. So there was no combination left to try.
+
+**The ceiling is a bound, not a hope.** With the demand fetch removed *entirely* (the best any overlap
+can do), the window costs **23.128 ms/token** (SPEC=4) / 23.834 (SPEC=3) - that is **+12.9 % against
+TP3 without a drafter (20.835)** and **+20.3 % against the layer split anchor (19.559)**. Even at zero
+fetch the window is 2.3 ms slower than the drafter-less TP3 path: the drafter saves too little (1.2-2.1
+accepted drafts per round) to pay the row price (19.38 ms per row) plus two collectives per layer.
+
+**What does win inside TP3: `SPEC=3`.** 32.942 → **29.784 ms/token (−9.59 %)**, bit-identical in both
+rounds. It is the best TP3-with-drafter arm and it still loses to the layer split by 44 %. Keep it as
+the TP3 optimum in the settings, not as a production default.
