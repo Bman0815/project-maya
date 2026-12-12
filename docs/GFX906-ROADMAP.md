@@ -623,3 +623,62 @@ control state and the production serve restarted. Method note for the chain: run
 
 Raw data: `run/kette/A414/{A414/w1.md, atlas/A414-w1.json}`, box `a414/` (`build.sh`,
 `build64.sh`, `arm.sh`, `pre.sh`, `prod/*`, `pre/*`).
+
+## A418 (12 Dec) — the head GEMV against the 775 GB/s ceiling: the ceiling was the wrong one, and the
+## shipped kernel is already the best arm of its family
+
+The question was whether the Q6_K one-column head GEMV (`output.weight`, 154880 x 4096, 520.40 MB) can
+be moved from 490-623 GB/s towards the 775 GB/s read ceiling — 152 GB/s, 0.1-0.15 ms/token. A 176 had
+left exactly this measurement open (S1 = the ceiling of the *pattern*, S2 = the same bytes as 16-byte
+loads). Both are measured now, on empty cards, with the SYNTH gate, bit-exactly, one parameter per arm,
+six interleaved rounds x 20 launches at 1725 MHz (median, spread 0.2-2.5 %).
+
+| Arm | whole head (520.40 MB) | GB/s | TP3 slice (173.47 MB) | GB/s |
+|---|---:|---:|---:|---:|
+| **production form** (`varc::mv_c14`, activation in LDS, 256 Thr) | **1193.28 us** | **436.1** | **371.65 us** | **467.5** |
+| dito, 128 Thr | 1419.77 us | 366.5 | 499.01 us | 348.2 |
+| dito, 64 Thr | 2220.82 us | 234.3 | 757.09 us | 229.5 |
+| older form (x direct from global, 256 Thr) | 1388.51 us | 374.8 | 476.56 us | 364.6 |
+| dito, 128 Thr / 64 Thr | 1356.61 / 1387.89 us | 383.6 / 375.0 | 458.49 / 485.30 us | 379.0 / 358.0 |
+| only the weight bytes (no activation) | 886.38 us | 587.1 | 273.51 us | 635.3 |
+| **S1: the whole dot pattern, no arithmetic** | 1260.70 us | **412.8** | 434.59 us | 399.8 |
+| **S2: the same bytes as `dwordx4`** | 705.24 us | **737.9** | 238.28 us | 729.2 |
+
+All variants are bit-identical to the reference on all 154,880 rows (and to a CPU double reference at
+4.0e-07). ISA parity: the bench's clone is 30 VGPR / 291 instructions against the production kernel's
+30 / 275 (and 25 / 211 against 23 / 205 for the older form) — the clone is the production kernel, not a
+look-alike.
+
+Three results:
+
+1. **The 775 GB/s ceiling belongs to `dwordx4`, not to this pattern.** The identical bytes read with
+   16-byte loads give 737.9 GB/s (95 % of the rig ceiling); the same bytes in the dot's own load idiom
+   — nine 1-4-byte loads per lane per 256-value block — give 412.8 GB/s even with the arithmetic removed
+   (S1). The gap is 1.69x and it lives in the load granularity of the 210-byte record, i.e. in the
+   format, not in the kernel. Repacking is out by rule, and 16-byte loads with a cross-lane exchange
+   were measured slower before.
+2. **Geometry is not a lever here, in either family.** 128 threads cost +18.98 % and 64 threads
+   +86.11 % in the production form; the older form only gets -2.30 % from 128 threads (inside the
+   session drift) and nothing from 64. The CERN/ALICE "small blocks, large grids" observation does not
+   transfer to this loop.
+3. **The shipped kernel is already the best arm**: variant C's LDS staging is worth -14.06 % (whole
+   head) and -22.01 % (TP3 slice) against the x-direct form, which is why it is in `start-maya.sh`
+   (`MV_LDS_ACT=1`). Nothing to switch.
+
+Two method notes worth more than the numbers:
+
+* **The arm marker must be the one only that arm owns.** The switch travels in the *generated config*
+  (`run/maya-gen/cfg-generated.json`), not in the environment — `start-maya.sh:99,179` writes it into
+  the config JSON. An `environ` check therefore says "variant C is off" while the log prints
+  `Q6_K one-column on variant C` 1919 times. Comparing the bench against the wrong arm produced a
+  phantom 35 % level gap for an hour; with the right arm the bench meets the engine's own head window
+  (371.65 us against 346.50-349.10 us, A417) within 6.5-7.3 %.
+* **A one-column study does not cover the hot path.** With `SPEC=4` the head runs with 4-5 columns
+  through `mvc_kernel_t<14, NC, R>` (`glm_fast.cu:2224`, `:7095-7110`), not through `mv_c14`. The next
+  lever at the head is there, not in another arm at `ncol = 1`.
+
+Open: the full-width level does not reproduce (1193.28 us here against the 835.0 us window of A340,
+a different epoch/layout) — A638.
+
+Raw data: `run/kette/A418/{A418/w1.md, A418/w1/{bench.hip, bench.out, isa.txt, map.json},
+atlas/A418-w1.json}`, box `a418/`.

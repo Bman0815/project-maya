@@ -35,7 +35,7 @@ is a microbench and never a decision.
 | `MAYA_GLM_CPU_CONCURRENT` | `1` | 0 measured at −0.02 % = inside the noise, so the engine default stays | AR | A229 |
 | `MAYA_GLM_HEADWISE_P2` | `1` | 32.660 against 33.433 ms = **−2.31 % AR** | bit-exact | A060 |
 | `MAYA_GLM_KDA_PREP_A` | `1` | 33.036 ms = **−1.19 % AR**; both together 32.184 ms = −3.73 % | bit-exact | A060 |
-| `MAYA_GLD_MV_LDS_ACT` | `1` | Q6_K GEMV with the activation in LDS (variant C): −37 % per kernel; **missing from the start chain once cost +11.9 % decode** | bit-exact | d208/d212, d223 |
+| `MAYA_GLD_MV_LDS_ACT` | `1` | Q6_K GEMV with the activation in LDS (variant C): −37 % per kernel; **missing from the start chain once cost +11.9 % decode**. Re-measured on the head (154880 x 4096, 520.40 MB): 1193.28 us = 436.1 GB/s against 1388.51 us = 374.8 GB/s for the x-direct form (TP3 slice 371.65 against 476.56 us, −14.06 %/−22.01 %, bit-exact) — the shipped form is the best of six arms, and 128/64-thread blocks cost +18.98 %/+86.11 %. The switch reaches the engine through the generated config, not the environment: an environ check says 'off' while the log says 'on' | AR kernel / SYNTH | d208/d212, d223, A418 |
 | `MAYA_GLMD_PF_ATTN`, `PF_PV` | `fdot2` | −18 % attention each against the f32 path (prefill) | — | d186/d189 |
 | `MAYA_GLM_TP_HEAD` | `1` | output head (Q6_K, 520 MB) split over the cards: **835.0 → 353.9 µs** per token (−57.6 %) in the engine; pillar probe is inside the fetch noise. Only active on the tensor-parallel path | text bit-exact | A340 |
 | `MAYA_GLM_GU_SPLIT` | `1` | `moe_gate_up` without the dead `ei == k` branch: 128 VGPR / 44 B priv / 13 spills → 61 / 0 / 0, two blocks per CU; **27.920 → 27.056 ms/token (−3.10 %)**, 10/10 | bit-exact | A322 |
@@ -256,3 +256,30 @@ Two things this entry exists for:
 
 Raw data: `run/kette/A415/A415/{w1.md, w1/box/}`, box `a415/` (`run.log`, `stats-s0|s1|s2.txt`,
 `ledger.jsonl`, `bench_a415.py`, `run_a415.sh`).
+
+## 7. The Q6_K one-column head GEMV (A418, 12 Dec) — the shipped form is the best of six arms; geometry rejected
+
+`output.weight`, 154880 x 4096 Q6_K, 520.40 MB, SYNTH on empty cards (gate `GUELTIG`, 1725 MHz,
+6 interleaved rounds x 20 launches, median, spread 0.2-2.5 %), every arm bit-exact on all 154,880 rows.
+
+| Arm | whole head | GB/s | TP3 slice (173.47 MB) | GB/s | Verdict |
+|---|---:|---:|---:|---:|---|
+| **production (`varc::mv_c14`, LDS activation, 256 Thr)** | **1193.28 us** | **436.1** | **371.65 us** | **467.5** | reference — already the best |
+| dito 128 Thr / 64 Thr | 1419.77 / 2220.82 us | 366.5 / 234.3 | 499.01 / 757.09 us | 348.2 / 229.5 | **rejected, +18.98 % / +86.11 %** |
+| older form (x direct, 256 Thr) | 1388.51 us | 374.8 | 476.56 us | 364.6 | **rejected, −14.06 % for the shipped form** |
+| older form 128 Thr / 64 Thr | 1356.61 / 1387.89 us | 383.6 / 375.0 | 458.49 / 485.30 us | 379.0 / 358.0 | rejected, −2.30 % / −0.04 % = inside the drift |
+| only the weight bytes (no activation) | 886.38 us | 587.1 | 273.51 us | 635.3 | diagnostic |
+| dot pattern, no arithmetic (S1) | 1260.70 us | 412.8 | 434.59 us | 399.8 | ceiling of the pattern |
+| same bytes as `dwordx4` (S2) | 705.24 us | 737.9 | 238.28 us | 729.2 | ceiling of the card (95 % of 775) |
+
+Why nothing is switched: the distance to 775 GB/s is the 210-byte record's load granularity
+(1.69x against `dwordx4` on identical bytes), not arithmetic (10.1 % on the pattern ceiling) and not
+geometry. Repacking is out by rule; 16-byte loads with a cross-lane exchange were measured slower.
+Grid multiples of 60 are not a free parameter — the block count follows from 154880 rows / 8 rows a
+block = 19360.
+
+**Marker for this switch:** `MAYA_GLD_MV_LDS_ACT` reaches the engine through the *generated config*
+(`start-maya.sh:99,179` -> `run/maya-gen/cfg-generated.json`), not through the environment. Checking
+`/proc/<pid>/environ` reports "off" while the log prints `Q6_K one-column on variant C` 1919 times —
+the log line is the marker, and with it the bench meets the engine's head window (371.65 us against
+346.50-349.10 us, A417) within 6.5-7.3 %.
