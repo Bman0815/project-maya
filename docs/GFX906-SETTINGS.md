@@ -205,3 +205,21 @@ three concurrent requests (see `GFX906-ROADMAP.md`, A551).
 | Setting | Value | What it does | Measured | Work item |
 |---|---|---|---|---|
 | `MAYA_GLM_TP_PROMPT` | `0` (unset) | `1` routes prompts through `prefill_run_tp`: every member reads the same chunk, the driver sums the two half-layer results per layer | layer split unchanged (same text, -0.12 % prompt time on a 432-token prompt, class 0.08 %); TP3 with `1` runs the group's collectives and stops in layer 3 at the router defect (A411, "0 of 256 routes"), TP3 with `0` serves the same prompt through the token path (432 tokens in 11008.7 ms) | A412, A411 |
+
+---
+
+## 4. Rows per block of the bf16 tile GEMV (A413, 12 Dec) — measured, not adopted
+
+There is no switch for this; it is a source constant (`MVC_ROWS` in the patch, `MV_ROWS` today). It is
+listed here so that nobody proposes it a second time without the numbers.
+
+| Setting | Value | What it does | Measured | Gate |
+|---|---|---|---|---|
+| rows per block of `mvc_kernel_bf16` | `8` unchanged (patch sets `16`) | 16 rows = 512 threads = 8 waves = 2 per SIMD; 2 blocks a CU stay (LDS tile unchanged at 32 KB) -> the 4 waves/SIMD that `MVC_FTILE=256` reaches with 4 blocks a CU, but with the x staging and the tile barriers shared by 16 rows instead of 8 | backbone 4096x4096: 405.9 / 407.0 / 405.8 us today -> **300.2 / 307.5 / 303.4 us**; but readout 1024x4096: 104.6 / 104.3 / 104.5 us (small tile) -> 114.7 / 114.2 / 114.1 us, because 16 rows a block halves the grid (64 blocks against 120 resident slots) | bit-exact 4/4 shapes, whole output; SYNTH only, no pillar |
+
+Reason for the rejection as a default: it is not a property of the kernel but of the launch geometry —
+it pays on the 4096-row shapes and loses on the 1024-row ones, so the adoptable form is a dispatch on
+`n_out` (A635) plus a grid that does not quantise (A636). The patch is
+`run/kette/A413/A413/w1/a413-patch.py`; it compiles in the real tree (rc 0, 42 VGPR, no spill) and has
+not been applied there.
+

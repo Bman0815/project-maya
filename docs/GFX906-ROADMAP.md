@@ -524,3 +524,51 @@ change to it was lost at the next restore. It now lives in this tree as a two-pa
 
 Raw data: `run/kette/A412/{A412/w1.md, A412/w1/patch/series/, atlas/A412-w1.json}`, box
 `a412/` (`answer-*.json`, `log-T1.txt`, `log-T3.txt`, binaries `3315cf50` before and `a07e1c2d` after).
+
+---
+
+## A413 (12 Dec) — rows per block 8 -> 16 in the bf16 tile GEMV: faster than today on every shape, slower than the smaller tile on the small ones, and the reason is the grid
+
+`mvc_kernel_bf16` (the tiled bf16 GEMV behind the draft backbone, `glm_fast.cu:2528`) runs at 82.4 GB/s
+on the 4096x4096 shape (the bench's own rate line, A361) against the measured 775 GB/s ceiling — so it
+is latency-bound, and the only lever that has ever moved it here is the number of waves a SIMD has in
+flight. A361 bought that by halving the LDS tile (`MVC_FTILE` 512 -> 256: 2 -> 4 blocks a CU, control
+405.9 us against 311.2 us). This posten buys the same 4 waves/SIMD the other way: **16 rows a block
+instead of 8** (512 threads = 8 waves = 2 per SIMD, still 2 blocks a CU because the tile is unchanged).
+Per row that halves the x staging and the tile barriers.
+
+Five arms in one binary, interleaved, empty cards, gate `GUELTIG`, 60/100/60 rounds, three runs, same
+binary; bit-exact against today's arm on 4/4 shapes over the whole output (float64 reference
+9.8e-09 .. 2.3e-08):
+
+| shape | FT512/rows8 (today) | FT256/rows8 (A361) | FT512/rows16 |
+|---|---|---|---|
+| backbone 4096x4096 | 405.9 / 407.0 / 405.8 us | 311.2 / 316.0 / 313.3 | **300.2 / 307.5 / 303.4** |
+| readout 1024x4096 | 150.1 / 150.6 / 150.9 | **104.6 / 104.3 / 104.5** | 114.7 / 114.2 / 114.1 |
+| inj_write 4096x512 | 63.5 / 65.1 / 63.5 | **47.4 / 47.5 / 47.5** | 48.2 / 48.3 / 48.2 |
+| inj_gates 1024x512 | 29.4 / 29.9 / 29.4 | **23.2 / 23.2 / 23.2** | 24.2 / 24.2 / 24.2 |
+
+- **Against today's arm it wins on all four shapes** (405.9 -> 300.2, 150.1 -> 114.7, 63.5 -> 48.2,
+  29.4 -> 24.2 us), and the ISA is unchanged in character: 1059 instructions, 42 VGPR (43 before), 2
+  `s_barrier`, no spill.
+- **Against the A361 arm it wins only on the backbone** (311.2 -> 300.2 and 316.0 -> 307.5 us) and
+  loses on the three small shapes (readout 104.6 -> 114.7 us). The cause is measured, not argued: 16
+  rows a block halves the grid (4096 rows -> 256 blocks, 1024 rows -> **64 blocks** against 2 blocks x
+  60 CU = 120 resident slots). A fifth arm with 32 rows a block (grid 128 -> 64 blocks at 1024 rows)
+  repeats the signature at 120.5 us, and a third arm (small tile *and* 16 rows) falls back to 2 blocks
+  a CU because 42 VGPR allow 5 waves a SIMD, not 8 — so the tile and the rows lever are not additive.
+- **The task's expectation (-20 us against FT=256) was not reached:** 311.2 -> 300.2 us and 316.0 ->
+  307.5 us in the two runs that arm was measured in.
+
+
+Adoption: **no** as a single constant — it would slow the small bf16 jobs, and there is no pillar
+number (this posten was a microbench; the production path is the layer split with IQ2_S and the Q4
+drafter, where this kernel only serves the bf16 router jobs). The patch is written and build-verified
+against the real tree: `run/kette/A413/A413/w1/a413-patch.py`, five sites, idempotent, and the patched
+translation unit compiles with the project's own CMake flags (rc 0, 167 s, `mvc_kernel_bf16` at 42
+VGPR, no spill) while source and object file of the tree stay untouched. The adoptable form is a
+per-`n_out` dispatch (A635) plus the grid-quantisation fix (A636).
+
+Raw data: `run/kette/A413/{A413/w1.md, A413/w1/{kernel.hip, a413-patch.py, verify_patch.sh,
+bench-out-run1-060.txt, bench-out-run2-100.txt, bench-out-run0301.txt, isa.txt}, atlas/A413-w1.json}`.
+
