@@ -37,6 +37,7 @@ experts/token in 14.70 ms (d173).
 | 28 Nov | 33.30 | 30.0 | reproduces d183 to 0.7 % | lane 16 confirmed (14: +30.0 %, 18: +1.7 %, 20: +3.3 %) | not measured | d187 |
 | 7 Dec | 31.779 LS AR / 27.474 TP3 AR | 31.5 / 36.4 | TP3 −13.5 % vs layer split | three-way tensor parallel, 6 starts/arm | bit-exact, 30/30 | A267 |
 | 9 Dec | 27.876 → 27.050 | not stated | −3.10 % | `moe_gate_up` SPLIT (see below) | bit-exact, 10/10 | A322 |
+| 9 Dec | 26.505 vs 27.840 | — | −4.79 % | T=4 fixed window at the 15,914-token prompt (T3 27.069, T5 27.358, T6 27.799); at 84 tokens 22.087 vs 23.448, at 4,784 tokens 26.279 vs 26.398 — layer split, control = the 0.75 cut, interleaved in one process | text not identical across requests (2–4 shas per block), 200 predicted tokens fixed | A419 |
 | 10 Dec | 26.873 → 21.667 (clean anchor 20.86) | 47.9 at 20.86 | −5.21 ms, −19.4 % | `PROMOTE=0` under TP3 (refill off) | bit-exact logits | A369, A388 |
 | 10 Dec | 19.72 | 50.7 | — | production layer split + DFlash2 | not applicable (serve path) | A387/A386 |
 | 10 Dec | draft 7.317 → 6.443 | — | −11.9 % draft; round −1.13 ms (−1.5 %) | two rows per warp in 4-column draft GEMVs | text 18/18 byte-identical | A565 |

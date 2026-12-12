@@ -56,6 +56,12 @@ paid. `MAYA_GLM_DFLASH_T` (the fixed-window switch) stays **empty** on purpose: 
 makes `SPEC_MIN_P` ineffective, and `T=2` is worse than the cut (23.1 against 21.7 ms). The measured
 window curve is flat from T=3 to T=6 (40.6 → 41.6 ms, +0.02 rows per row) while the draft grows
 8.4 → 13.7 ms (+1.8 ms per draft) and tokens/round saturate at 2.3–2.5. Never pin below 3 (A359).
+**And the curve does not turn at long context (A419, 9 Dec):** with the control at the 0.75 cut,
+T=4 is the best fixed window at 84, 4,784 and 15,914 prompt tokens — 22.087 against 23.448,
+26.279 against 26.398, 26.505 against 27.840 ms/token (layer split, interleaved in one process,
+18/18 paired rounds negative). No `T = f(L)` is needed; the size of the gain follows the control's
+hits per round (2.08 / 2.63 / 2.44 tokens), not the context length. The one open point is the cut
+the measurement used: A386's 0.5 cut is not in this A/B (A639).
 
 ---
 
