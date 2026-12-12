@@ -493,3 +493,34 @@ valid.
 
 Raw data: `run/kette/A624/{A624/w1.md, A624/w1/{bench_a624.py, window_a624.sh}, atlas/A624-w1.json}`,
 box `/root/a624/{ledger-a624.jsonl, raw/, stats-A2.txt, stats-A4.txt}`.
+
+---
+
+## A412 (12 Dec) — the tensor-parallel prompt path is back in the reference tree, and where it stops
+
+The batched prompt over a TP group (`prefill_run_tp`, built in A296, gated open by the partial head tile of
+A325, crashed by the member-body lifetime defect fixed in A380) existed only inside worker trees. Every
+change to it was lost at the next restore. It now lives in this tree as a two-patch series.
+
+- **Applied:** `0001-a325-partial-head-tile.patch` (`glm_batch.cu`, `glm_batch.hpp`, `glm_prefill_dsa.*`)
+  and `0002-a296-tp-prompt-path.patch` (`glm_model.hpp`, `glm_prefill.cu`, `glm_tp.cu`), rebased by hand
+  onto today's `glm_tp.cu` (which has grown since: A333's fused round kernel with four flag lines per
+  member, A276's `float4` driver sum, A340's head timing). Builds clean (`maya`, all targets).
+- **Layer split is untouched, measured:** the reference arm (layer split 15,30, AR, 432-token prompt,
+  T=0, 16 tokens) returns the **same text** before and after and moves by -0.12 % prompt time
+  (5320.6 ms -> 5314.1 ms, the class is 0.08 %, so: no effect). Under `tp_on()` false the whole path is
+  dead code; that is the gate this change had to pass.
+- **TP3: the path runs and stops at the router.** With `MAYA_GLM_TP_PROMPT=1` the group loads, the
+  collectives are served (no hang, no fault) and the first prompt dies in layer 3:
+  `glm router: prompt layer 3 invalid expert ID or non-finite score (0 of 256 routes)` — twice, on two
+  binaries. That is the open router defect under tensor parallel (A411), not this port: a missing
+  collective would hang in the pull kernel rather than produce a router error.
+- **Therefore the path is a switch, default off.** `MAYA_GLM_TP_PROMPT=1` engages it; unset keeps the
+  token path that works today (TP3, same prompt: 432 tokens in 11008.7 ms = 25.48 ms/token, 16 tokens
+  out). Without the switch TP3 prompt serving would move from "slow but working" to "HTTP 400".
+- **A bit gate on activation hashes is still missing:** `MAYA_GLM_DET_TRACE=1` (the `DT pf` hashes) kills
+  the engine right after the 32-token warm prompt — same binary, same environment, only that variable
+  added. The gate above therefore compares generated tokens, not per-layer hashes. Work item A634.
+
+Raw data: `run/kette/A412/{A412/w1.md, A412/w1/patch/series/, atlas/A412-w1.json}`, box
+`a412/` (`answer-*.json`, `log-T1.txt`, `log-T3.txt`, binaries `3315cf50` before and `a07e1c2d` after).

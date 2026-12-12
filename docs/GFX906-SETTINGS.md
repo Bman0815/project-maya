@@ -197,3 +197,11 @@ express. Neither changes what `./start-maya.sh` does when it is run as before.
 Both are documented as rejections of the *layout* they were built to test, not as recommended
 settings: one instance per card measured **slower** than one sharded instance under agent load at
 three concurrent requests (see `GFX906-ROADMAP.md`, A551).
+
+---
+
+## 3. The TP prompt path's switch (A412, 12 Dec)
+
+| Setting | Value | What it does | Measured | Work item |
+|---|---|---|---|---|
+| `MAYA_GLM_TP_PROMPT` | `0` (unset) | `1` routes prompts through `prefill_run_tp`: every member reads the same chunk, the driver sums the two half-layer results per layer | layer split unchanged (same text, -0.12 % prompt time on a 432-token prompt, class 0.08 %); TP3 with `1` runs the group's collectives and stops in layer 3 at the router defect (A411, "0 of 256 routes"), TP3 with `0` serves the same prompt through the token path (432 tokens in 11008.7 ms) | A412, A411 |
