@@ -12,7 +12,7 @@ one specific card — the **AMD Instinct MI50 32 GB (gfx906, wave64, 60 CUs)**, 
 cores, without FP8/FP4, and without peer-to-peer. On three of them, serving **GLM-5.3-Flash
 (321 B, 45 layers, MoE, IQ2_S tier, Maya-M)**:
 
-| Layout | Drafter | ms/token | tokens/s |
+| Layout | Drafter | ms/token | tokens/s (200 tokens prose) |
 |---|---|---:|---:|
 | layer split 15/15/15 on 3 cards | DFlash2 | **19.72** | **50.7** |
 | layer split 15/15/15 on 3 cards | none (AR anchor) | 31.78 | 31.5 |
