@@ -2193,7 +2193,12 @@ __global__ void __launch_bounds__(MMA_W * 32) mvc_mma_q4_K(const MAYA_GRID_CONST
 constexpr int MVC_R = 4;   // rows a warp - 2 for Q8_0 / Q4_K from 8 columns (four rows of those ran out of registers:
                            // 8 columns took 2.7x the time of 4; with two, 1.6-1.8x), Q6_K keeps four (two: slower);
                            // Q5_K (DecW<13>: Q4_K's registers plus the fifth bit) takes Q4_K's rows
-constexpr int mvc_rows(int type, int nc) { return nc >= 8 && type != 14 ? 2 : MVC_R; }
+// A655 (12.12.): Q6_K with exactly TWO activation columns - the DFlash2 draft's target head
+// (154880 x 4096, ncol = the draft columns) - takes two rows a warp, not four: four rows a warp read four
+// row streams of 3360 B per step and ran at 225 GB/s against 364, bit-exact (0 of 309.760 values differ).
+// SYNTH 2.309 -> 1.430 ms; in the engine the head 2.195 -> 1.083 ms, the draft 7.58 -> 5.35 ms a round,
+// the pillar at T=3 33.852 -> 32.608 ms/token (-3.68 %, 3/3 interleaved, same answer text).
+constexpr int mvc_rows(int type, int nc) { return nc >= 8 && type != 14 ? 2 : (type == 14 && nc == 2 ? 2 : MVC_R); }
 
 template<int T, int NC, int R = mvc_rows(T, NC)>
 __global__ void __launch_bounds__(256) mvc_kernel_t(const MAYA_GRID_CONSTANT MvBatch b) {

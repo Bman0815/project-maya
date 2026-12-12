@@ -808,3 +808,32 @@ variable; without it the run is bit-identical. Patch and analysis scripts are in
 
 Raw data: `run/kette/A649/{A649/w1.md, atlas/A649-w1.json, A649/w1/{patch_a649.py, fix_a649.py,
 fix2_a649.py, arm_a649.sh, bench_a649.py, analyse_a649.py}}`, box `a649/` (803 windows x 3 members).
+
+## The draft head at several columns: not re-read, but four rows a warp (A655, 12 Dec)
+
+The decomposition of the speculative round left one atom marked as broken: the drafter's target head
+cost **0.817 ms at one column and 2.389 ms at two** (2.93x), and the reading was "the weights are read
+once per column". A trace of the live dispatch says otherwise — the head is **Q6_K 154880 x 4096**
+(496 MB), type 14, and it runs **one** kernel that reads the weights once for all columns
+(`mvc_kernel_t<T,NC,R>`); what it does not do is keep the row count right: at two columns it still took
+**four weight rows a warp** (MVC_R), four row streams of 3360 B each per step.
+
+Two rows a warp, measured on the empty cards with the arithmetic unchanged (0 of 309.760 values
+differ from the one-column kernel, per column):
+
+| arm | 154880 x 4096 | GB/s | 12288 x 4096 | 4096 x 4096 |
+|---|---:|---:|---:|---:|
+| one column, variant C (activation in LDS, shipped) | 1.147 ms | 454 | 0.082 | 0.035 |
+| two columns, R=4 (shipped until now) | 2.309 ms | 225 | 0.269 | 0.085 |
+| two columns, R=2 | **1.430 ms** | **364** | **0.096** | **0.041** |
+| two columns, R=1 | 1.889 ms | 275 | 0.145 | 0.055 |
+| two columns as a column loop | 2.781 ms | 187 | 0.219 | 0.066 |
+
+In the engine (3x MI50, tensor parallel, T=3, one binary, the arm chosen by `MAYA_GLM_MV_ROWS_FORM`):
+head **2.195 → 1.083 ms**, draft **7.58 → 5.35 ms a round**, pillar **33.852 → 32.608 ms/token**
+(−3.68 %, three of three interleaved requests, the same answer text in all three). ISA: 78 VGPR / 725
+instructions at R=4 against 62 / 444 at R=2, no spills either way.
+
+The production path drafts three columns (`SPEC=4`) and does not take this branch; there the padded
+four-column kernel costs 1.956 ms against 1.741 ms for an exact three-column kernel, which the AMD
+build never instantiates — that is the next question, not this one.
