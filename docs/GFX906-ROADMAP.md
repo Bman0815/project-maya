@@ -572,3 +572,45 @@ per-`n_out` dispatch (A635) plus the grid-quantisation fix (A636).
 Raw data: `run/kette/A413/{A413/w1.md, A413/w1/{kernel.hip, a413-patch.py, verify_patch.sh,
 bench-out-run1-060.txt, bench-out-run2-100.txt, bench-out-run0301.txt, isa.txt}, atlas/A413-w1.json}`.
 
+
+---
+
+## A414 (12 Dec) — the smaller LDS tile reaches the production tree and changes nothing measurable: the consumer is gone
+
+This is the adoption attempt A361 asked for: apply `MVC_FTILE` 512 -> 256 to the production tree
+(reference branch, engine commit `d7b30263`), build it, and measure both paths the task named — the
+bf16 drafter arm and the production pillar. The patch is one line, idempotent, and the kernel side
+was already proven (A361: -21 .. -31 % at the kernel, bit-exact on 4/4 shapes; A413 in this very
+tree: 405.9 -> 311.2 us on the backbone).
+
+**The bf16 drafter arm cannot start in this tree.** `glm_dflash.cu:853` requires the DFlash2 draft
+format ("no candidate selector / grouped convolution"), so the DSpine2 bf16 drafter that A361
+measured (-10.0 / -10.3 % per draft round, 48.28/48.56 -> 43.47/43.55 ms) is rejected before READY.
+A361 ran on the A306 tree; the number is not contradicted, it is simply unreachable here.
+
+Replacements measured in one window, gate `GUELTIG` on every arm, control binary = the binary the
+production serve runs (`a07e1c2d`), variant = same tree with the tile halved (`137a9112`):
+
+| path | control | variant | reading |
+|---|---|---|---|
+| production pillar, layer split 15/30, Q4 drafter, 200 tokens T=0, 6 measurements per arm | 20.902 ms/token | 20.464 ms/token | spread per arm 2-7 %, four different output texts -> **not provable**, not worse |
+| prefill 8k tokens, 3 fresh requests per arm, 2 arms interleaved | 27209.8 ms (295.1 tok/s) | 27319.8 ms (293.9 tok/s) | +0.40 %, control against control of the same length differs by 0.85 % -> **inside the drift** |
+| prefill 21k tokens, 2 fresh requests per arm | 63639.2 ms (330.5 tok/s) | 63864.2 ms (329.3 tok/s) | +0.35 %, control against control 0.23 % |
+
+**The canary is what makes the null result a finding.** A third build with `MVC_FTILE = 64` — eight
+times the tiles and barriers — should break any path on which the kernel is critical. It measures
+27066.2 ms at 8k (control 27209.8) and 63365.9 ms at 21k (control 63639.2): **identical**. So the
+bf16 tile GEMV is on no live critical path in this tree, and the prefill A/B above had no resolving
+power for the kernel at all. That is consistent with what the launcher does: `mvc_kernel_bf16` only
+collects jobs with `ncol > 1` and sizes the shared memory as `nc * MVC_FTILE * 4`
+(`glm_fast.cu:7092-7123`), so single-token decode (router with `ncol = 1`) never enters it, and the
+prefill wall is the copy lane (88-97 % of a stage, A297/A033), not this GEMV.
+
+Adoption: **no**. The kernel gain is real and the one-line change is harmless, but nothing in this
+tree consumes it: the tree stays at `MVC_FTILE = 512`, source and binary verified back to the
+control state and the production serve restarted. Method note for the chain: run the canary first
+(flip the constant eightfold, 4 minutes) — without it, "no effect" cannot be told apart from
+"wrong path measured".
+
+Raw data: `run/kette/A414/{A414/w1.md, atlas/A414-w1.json}`, box `a414/` (`build.sh`,
+`build64.sh`, `arm.sh`, `pre.sh`, `prod/*`, `pre/*`).

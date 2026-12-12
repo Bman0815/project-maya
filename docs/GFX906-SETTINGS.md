@@ -223,3 +223,16 @@ it pays on the 4096-row shapes and loses on the 1024-row ones, so the adoptable 
 `run/kette/A413/A413/w1/a413-patch.py`; it compiles in the real tree (rc 0, 42 VGPR, no spill) and has
 not been applied there.
 
+---
+
+## 5. The LDS tile of the bf16 tile GEMV (A414, 12 Dec) — measured end to end, not adopted
+
+| Setting | Value | What it does | Measured | Gate |
+|---|---|---|---|---|
+| `MVC_FTILE` of `mvc_kernel_bf16` | `512` unchanged (patch sets `256`) | halves the shared-memory tile per block, so the driver admits 4 blocks a CU instead of 2 (2 -> 4 waves a SIMD); the tile is a loop bound, so the instruction stream and the arithmetic do not change | kernel (today's tree, A413): backbone 405.9 -> 311.2 us; engine: production pillar 20.902 -> 20.464 ms/token (spread per arm 2-7 %, not provable), prefill 8k +0.40 %, 21k +0.35 %, and a canary at `MVC_FTILE=64` is identical (27066.2 / 63365.9 ms) | bit-exact 4/4 shapes (A361/A413); engine arms gate `GUELTIG` 8/8 |
+| bf16 drafter arm (DSpine2) | not startable | `glm_dflash.cu:853` accepts only DFlash2 drafts, so the one path where this GEMV carries the round's bytes is closed in this tree | A361 on the older tree: 48.28/48.56 -> 43.47/43.55 ms per draft round | engine refuses to start |
+
+Reason for the rejection: the win is at the kernel, but no live path in this tree consumes that
+kernel (decode uses `ncol = 1` and never enters it; prefill is copy-lane bound, proven by the
+canary). Whoever re-opens a bf16-heavy path should take `MVC_FTILE = 256` with it — the kernel
+number is there, the engine number is not.
