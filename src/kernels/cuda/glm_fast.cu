@@ -3515,10 +3515,7 @@ __device__ __forceinline__ float lat_any(const uint16_t* lat, bool q8, int kv_lo
               : lat_f(lat[(size_t) kv_lora * cell + c]);
 }
 // one latent row into its INT8 record: lane l of the warp holding values [32 w, 32 w + 32) stores value c
-__device__ __forceinline__ void lat8_store_warp(float y, uint8_t* rec, int kv_lora, int c, int lane) {
-    float amax = fabsf(y);
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+__device__ __forceinline__ void lat8_store_warp(float y, uint8_t* rec, int kv_lora, int c, int lane, float amax) {
     const __half d16 = __float2half(amax / 127.0f);
     const float d = __half2float(d16);
     const int q = d > 0.0f ? max(-127, min(127, __float2int_rn(y / d))) : 0;
@@ -3526,9 +3523,10 @@ __device__ __forceinline__ void lat8_store_warp(float y, uint8_t* rec, int kv_lo
     if (lane == 0) ((__half*) (rec + kv_lora))[c >> 5] = d16;
 }
 // value c of a latent row y into row `row` of a cache (FP16 rows, or INT8 records written by whole warps)
-__device__ __forceinline__ void lat_put(uint16_t* lat, int64_t row, float y, bool q8, int kv_lora, int c) {
+__device__ __forceinline__ void lat_put(uint16_t* lat, int64_t row, float y, bool q8, int kv_lora, int c,
+                                    float amax) {
     if (q8)
-        lat8_store_warp(y, (uint8_t*) lat + (size_t) lat8_rec_bytes(kv_lora) * row, kv_lora, c, c & 31);
+        lat8_store_warp(y, (uint8_t*) lat + (size_t) lat8_rec_bytes(kv_lora) * row, kv_lora, c, c & 31, amax);
     else
         lat[(size_t) kv_lora * row + c] = lat_h(y);
 }
@@ -3562,11 +3560,15 @@ __global__ void __launch_bounds__(512) dsa_prep_kernel(const MAYA_GRID_CONSTANT 
         const float inv = rsqrtf(ss / (float) a.kv_lora + a.eps);
         if (tid < a.kv_lora) {   // (kv_lora % 32 == 0: whole warps)
             const float y = v * inv * a.kv_norm[tid];
-            if (a.lat != nullptr) lat_put(a.lat, a.p, y, a.lat_q8, a.kv_lora, tid);
+            // A646: one warp amax for all destinations of this value (the same 32 values, so the same
+            // maximum), across DPP/ds_swizzle instead of 5 ds_bpermute - warp_max is the butterfly the
+            // block sums in this file already use on gfx906.
+            const float amax = a.lat_q8 ? warp_max(fabsf(y)) : 0.0f;
+            if (a.lat != nullptr) lat_put(a.lat, a.p, y, a.lat_q8, a.kv_lora, tid, amax);
             if (a.lat_host != nullptr) {   // KV streaming: the host copy, and the block's VRAM slot when it is resident
-                lat_put(a.lat_host, a.p, y, a.lat_q8, a.kv_lora, tid);
+                lat_put(a.lat_host, a.p, y, a.lat_q8, a.kv_lora, tid, amax);
                 const int sl = a.lat_table[a.p / a.lat_page];
-                if (sl >= 0) lat_put(a.lat_slots, (int64_t) sl * a.lat_page + a.p % a.lat_page, y, a.lat_q8, a.kv_lora, tid);
+                if (sl >= 0) lat_put(a.lat_slots, (int64_t) sl * a.lat_page + a.p % a.lat_page, y, a.lat_q8, a.kv_lora, tid, amax);
             }
         }
         return;

@@ -311,3 +311,49 @@ accepted drafts per round) to pay the row price (19.38 ms per row) plus two coll
 **What does win inside TP3: `SPEC=3`.** 32.942 → **29.784 ms/token (−9.59 %)**, bit-identical in both
 rounds. It is the best TP3-with-drafter arm and it still loses to the layer split by 44 %. Keep it as
 the TP3 optimum in the settings, not as a production default.
+
+---
+
+## 8. Source-level default: the INT8 latent store's amax (A646, 12 Dec)
+ — the INT8 latent store's amax: five exchanges through the VALU instead of fifteen through LDS
+
+`lat8_store_warp` (`src/kernels/cuda/glm_fast.cu`) took the warp's `amax` with five
+`__shfl_xor_sync` steps — and `dsa_prep_kernel` called it **three times per value** (the latent cache,
+the host copy, the resident slot), so the kernel issued **15** `ds_bpermute` per value group. On gfx906
+`__shfl_xor_sync` is a `ds_bpermute` plus an `s_waitcnt lgkmcnt`; the partner lane `^16/8/4` is readable
+with `ds_swizzle` BitMode and `^2/^1` with DPP `quad_perm`, across the VALU — the butterfly
+`warp_sum`/`warp_max` in the same file already use (A167, A233).
+
+The change is two lines of mechanism: `amax = warp_max(fabsf(y))`, and the amax is hoisted out of the
+three destinations (the same 32 values, so the same maximum). Same operations, same values, same order —
+IEEE `fmax` is commutative — so the bits do not move.
+
+| | before | after |
+|---|---|---|
+| `glmf::dsa_prep_kernel` `ds_bpermute` | 15 | **0** |
+| instructions / `s_waitcnt` | 1309 / 68 | **1202 / 56** |
+| VGPR (spill) | 28 (0) | 28 (0) |
+| SYNTH, one warp max over 32 lanes (1920 warps, 5 rounds) | 0.61 ns per exchange set | **0.29 ns** (2.10x) |
+| SYNTH bit gate | — | 1920 / 1920 warp sums identical |
+| AR anchor, 6 interleaved rounds, 200 tokens, T=0 | 29.593 ms/token (median) | **29.554 ms/token** — -0.084 %, 4/6 pairs negative |
+| answer text | — | one SHA in 13/13 runs (both arms) |
+
+Honest reading: the E2E effect is **below the resolution** of the arm (session spread 0.30-0.66 %), so
+this is booked as an isolated micro-gain that is now the default — not as an end-to-end win. It is
+cheaper by construction (15 → 5 exchange sets, -107 instructions) and no other arm gets slower.
+
+**Two negative results from the same item, and they are the useful part.**
+
+* The obvious place, `glmd_fast.cu` (`glm_dsa_fast` = the module A423 found live for the DFlash window
+  arm), was patched, built and measured first: **its entry marker never fired** in the AR arm
+  (`[[A646] glmd dsa_prep fired]` absent, 200 tokens). Markers in `glmf` and `glmb` did fire. The AR
+  decode runs `glmf` + `glmb`; A423's liveness finding does not transfer to the AR arm.
+* The `hc_ffn` candidate of A152 (`b != 0` reduces 5 rows instead of 25) is **void, not marginal**:
+  block 0 keeps all 26 rows, and a second `grid_barrier` after the loop makes the other 31 blocks wait
+  for block 0, so the kernel's maximum over blocks does not change. A170 measured -0.036 % (4/6,
+  overlapping ranges) — consistent with zero.
+
+Open: `glm_batch.cu` (`glmb`, live) has 38 `__shfl` sites and no DPP helper; the 2-3 step exchanges at
+`:320`, `:1144`, `:1381`, `:1483` are not measured yet.
+
+Raw data: `run/kette/A646/A646/w1.md` (report) plus the drivers in `run/kette/A646/A646/w1/`.
