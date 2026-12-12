@@ -727,3 +727,84 @@ Open: `glm_batch.cu` (`glmb`, live) has 38 `__shfl` sites and no DPP helper; the
 
 Raw data: `run/kette/A646/{A646/w1.md, A646/w1/{a646-patch-glmf.py, a646_synth.hip, isa646.py,
 one-arm646.sh, rounds646.sh}}`, box `a646/`.
+
+## A649 — the draft round decomposed to microseconds: where the 58 ms of a round sit, one draft at a time
+
+The user's question was not a number at the pillar but a cause list: a round of the speculative decode,
+every step from the selector to the last verify row in microseconds, summing to 100 %. Answers below are
+tensor-parallel (3 members, every member holds all 45 layers), 200 tokens, T=0, one anchor row plus one
+draft (`MAYA_GLM_DFLASH_T=2`, every draft verified), medians over 802 rounds in one process.
+
+| step | ms per round | share |
+|---|---|---|
+| draft: embedding rows + 8-layer backbone (B = 2 rows) | 3.277 | 5.6 % |
+| draft: target head, one column (Q8_0 4096x154880, split over the members) | 0.817 | 1.4 % |
+| draft: top-k (slice + merge) / walk + copy out / selector gate | 0.197 / 0.036 / 0.015 | 0.4 % |
+| **draft total** | **4.401** | **7.5 %** |
+| **verify window total** (45 layers, 90 collectives, head + pick) | **53.614** | **91.9 %** |
+| commit + inject + emit (host) | 0.137 | 0.2 % |
+| **round** | **58.343** | 100 % |
+
+Sum check: `draft + window + rest` equals the round to **0.001 ms** over 802 rounds, and
+`round / (1 + accepted)` reproduces the measured pillar to **+0.22 % / -0.06 %** in every one of six
+runs (T=2 and T=3 arms). That is the first time a speculative round is closed to 100 % on this card.
+
+Inside the window, per member, summing over all 45 layers (budget = median over windows of the
+per-phase sum, closing to 100.0 / 100.1 / 100.2 % of each member's event span):
+
+| phase | member 0 | member 1 | member 2 |
+|---|---|---|---|
+| MoE routing incl. the RAM-fetch wait | **9.79 ms (20.1 %)** | 6.19 | 6.40 |
+| MoE experts (gate/up + down) | 9.72 (19.9 %) | 9.62 | 9.63 |
+| KDA projections (6 GEMVs per layer) | 6.10 (12.5 %) | 6.06 | 6.05 |
+| MoE router / shared-expert mv | 4.14 (8.5 %) | 4.07 | 4.07 |
+| DSA attention | 3.80 (7.8 %) | 3.80 | 3.80 |
+| hyper-connections (Sinkhorn, 2x a layer) | 3.38 (6.9 %) | 3.26 | 3.25 |
+| second collective of each layer | 1.71 (3.5 %) | **5.67 (11.6 %)** | **5.48 (11.2 %)** |
+| first collective of each layer | 1.62 (3.3 %) | 2.28 | 2.13 |
+| KDA prep + scan / KDA out mv | 1.62 / 1.99 | 1.61 / 2.08 | 1.62 / 2.07 |
+| DSA projections (proj + prep + q) | 2.15 | 2.09 | 2.09 |
+| DSA out mv / dense FFN / drafter capture | 1.13 / 0.77 / 0.63 | 1.21 / 0.74 / 0.19 | 1.21 / 0.74 / 0.19 |
+| **sum (event span)** | **48.75** | **49.04** | **48.92** |
+
+Reading: the round is balanced in **total** (48.7-49.0 ms per member) but not in **where** the waiting
+sits. Member 0 carries 3.5 ms more routing (the RAM fetch lands there) and the other two pay it back in
+the second collective of every layer (5.7 against 1.7 ms). Two of the three roles are the same wait.
+
+Four findings that are new and measured:
+
+1. **Under tensor parallel a draft and the verify window do not overlap.** `pipe` is
+   `split_next_ != nullptr && ...` (`glm_dflash.cu:1826`), and a tensor-parallel group has no split
+   chain, so the round is strictly sequential: 4.40 ms of draft, then 53.6 ms of window. On the layer
+   split the same process prints `glm dflash window: pipelined (parts 3, ...)`. The 4.40 ms are therefore
+   pure added time (2.56 ms per token), not hidden work.
+2. **The draft head reads the vocabulary weights once per column.** One column: 0.817 ms with the split
+   (274 GB/s per card, 823 GB/s aggregate — at the measured 775 GB/s ceiling, so nothing is broken
+   there). Two columns: **2.389 ms, 2.93x**, i.e. 1.57 ms for the second column although the weights are
+   the same bytes. This is the `ncol` mechanism A652 measured in the window's mv dispatcher, at a second
+   call site.
+3. **"A window with zero drafts" does not exist, and the token path with a resident drafter is not the
+   anchor.** `MAYA_GLM_DFLASH_MIN=0` with `--spec-min-p 0.95` keeps no draft at all and still costs
+   **27.88 ms/token against 20.83 for the AR arm**: `draft_start` always computes the full width
+   (`glm_dflash.cu:1921`), the cut happens in `draft_finish`. 4.40 of those 7.05 ms are the draft
+   itself; the rest is drafter features and the token path instead of a window.
+4. **A wrong draft costs the whole window.** Rounds with no accepted draft cost 57.50 ms and yield one
+   token (57.50 ms/token); rounds with one accepted draft cost 58.55 ms and yield two (29.28). The
+   number of drafts verified is not the lever, the acceptance is.
+
+Instrumentation price, measured on the same binary and the same text, per token:
+`WIN_PROF` (about 500 event records per window) **+2.16 ms (+6.8 %)**, the JSONL sequence dumps **+0.93
+(+2.9 %)**, together **+3.08 (+9.7 %)**. So every phase share above is a share of an instrumented round;
+the shares are the finding, the absolute times are not.
+
+Arms (medians of 3 pillar runs each, gate valid): AR 20.83 · no draft kept 27.88 · window T=2 clean
+31.74 · T=2 + events 33.90 · T=2 + events + dumps 34.82 · T=3 + all 33.07 ms/token.
+
+Tool, not a lever: an explicit `layer` mark at the start of every layer, a mark of its own after the
+**second** collective of each layer (before, it landed in the next layer's gap and could not be separated
+from the first), the ordered event series of each member as JSONL, seven events across the draft's own
+steps, and one line per round with draft / window / rest. Every block hangs off its own environment
+variable; without it the run is bit-identical. Patch and analysis scripts are in the report's directory.
+
+Raw data: `run/kette/A649/{A649/w1.md, atlas/A649-w1.json, A649/w1/{patch_a649.py, fix_a649.py,
+fix2_a649.py, arm_a649.sh, bench_a649.py, analyse_a649.py}}`, box `a649/` (803 windows x 3 members).
