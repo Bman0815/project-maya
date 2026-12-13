@@ -312,3 +312,35 @@ prompt runs. Set `MAYA_GLM_PREFILL_SUB=1024` to get those experts back.
 So decode at 131K is **1.7× the short-prompt cost** (19.559 → 33.641 ms production), and the drafter
 still saves 25.6 % there. Any comparison against a leaderboard row measured at 131K has to use these
 numbers, not the 50.7 of a short prompt.
+
+---
+
+## 7. The 12-13 December batch: what is now in the tree, and what is closed
+
+Same rule as everywhere in this file - a proven gain becomes the default, and a lever that lost is
+written down with the number it lost at. None of the entries below are environment switches in
+`start-maya.sh` unless the switch column says so: four of them are code defaults in the kernel tree,
+which is the stronger form of the same decision.
+
+| Item | Atom | Mechanism | Measured | Verdict |
+|---|---|---|---|---|
+| A675 | `moe_down<18,4>`, `T == 18` | `#pragma unroll 1` on the row dot, 121 → 44 VGPR | pillar 29.343 → **29.034 ms/token (−1.05 %)**, 6/6 pairs, bit-exact | **in the tree** |
+| A692 | `moe_down<18,4>`, `T == 18` | `int4` `load_xv` + `base + r*drb` instead of the `rows[4]` pointer array, 35 VGPR | kernel −8.01 % (19.3 MB) / −6.31 % (9.6 MB); pillar −0.0935 ms (**−0.33 %**), prod −0.0511 ms (−0.22 %), bit-exact 150/150 | **in the tree** (gate formally 2/3, extended block 5/6 - see the roadmap entry) |
+| A688 | `mv_shexp_mix` | two rows per warp, no entry barrier, `nb == 16`, unroll 4 | SYNTH −12.4 %; prod **−0.493 ms/token (−2.11 %)**, bit-exact | **in the tree** (`c5457ed5`) |
+| A693 | `mla_split` | 8-element LDS staging, mask-free score, `ds_read_b128` PV, unroll 4, out-of-cell skip | kernel −57.9…−60.1 % on four shapes, 0/4,802,816; pillar **28.4447 → 27.6472 ms (−2.80 %)**, 6/6; prod **23.1337 → 22.3874 ms (−3.23 %)**, 4/4 | **in the tree**, `MAYA_GLM_MLA_VOPT` default on at `kv_lora == 512` |
+| A690 | `moe_gate_up<22,16>` | LDS staging of the activation, persistent CTAs, `NW=8`, serial unroll | best bit-exact arm −8.00 % on SYNTH, at the pillar **+0.020 ms** mean, 1/3 negative; `NW=8` −19.11 % but not bit-exact | **do not set** |
+| A691 | `varc::mv_c14` small shapes | barrier-free unroll 4, 128 threads, 32-block chunks, split-K 2 | −2.97 % on one shape, **+4.26 %** and **+40.64 %** on the others; split-K lossy | **closed**: 1.71 waves/CU has no air |
+| A694 | `hc3` | phase-1 overlap, reduction trimming, `float4` LDS reads | best −1.99 % SYNTH → −0.027 ms/token projected | **closed** under the 2 % synth gate, no engine build |
+| A695 | `moe_route` | parallel warps + DPP top-k | **unreachable live**: needs `!rank_sel`, the 288-expert pack sets `rank_sel = 1`; inert arm +0.09 % AR / +0.33 % prod | **do not build again** |
+| A696 | `moe_down<21,4>` | the A675 serial unroll at `T == 21` (121 → 58 VGPR) | 6/12 pairs on raw ms/token, no majority | **not adopted**; the mechanism stays at `T == 18` |
+| A697 | `rdna_shared_down` | 2 rows/warp Q8_0 specialisation | **dead gate**: live pack is `sh_type = 14` (Q6_K) on all three cards | **reverted**; A697b (Q6_K through `varc::mv_c14`) in flight |
+
+Two rules came out of this batch and are worth more than the entries:
+
+1. **Prove the arm is live before you measure it.** A695 and A697 were both built, both measured on
+   empty cards, and both turned out to sit behind a gate the live pack does not satisfy. Their
+   synthetic numbers were real and applied to nothing. The trace line is now part of every kernel
+   item's first step, not its last.
+2. **Price a kernel at the token, in the same window, one binary, the switch as the only
+   difference.** A693's two predecessors both produced 16-59 % on the kernel and zero at the token;
+   the third landed −2.80 % because the same binary ran both arms and the pairing was interleaved.
