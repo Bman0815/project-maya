@@ -1109,3 +1109,78 @@ same window, with one binary and the switch as the only difference.
 | A695 | `moe_route` | parallel warps + DPP top-k | **unreachable in the live path**: `route_par` requires `!rank_sel`, and the 288-expert pack sets `rank_sel = 1`; the arm is inert, +0.09 % (AR) / +0.33 % (prod) | rejected; no follow-up (the reachable path is 1.3 % slower anyway, A133) |
 | A696 | `moe_down<21,4>` | the A675 serial-unroll mechanism moved to `T == 21` (121 → 58 VGPR) | **6/12** pairs on raw ms/token — no majority | not adopted; the mechanism stays limited to `T == 18` |
 | A697 | `rdna_shared_down` | 2 rows/warp specialisation for the shared-expert down projection at `sh_type == 8` | **dead gate**: the live pack reports `sh_type = 14` (Q6_K) on all three cards, so the Q8_0 branch never fires; the synthetic −18 % was for a shape that does not exist here | reverted; successor A697b (same idea as a Q6_K specialisation through the existing `varc::mv_c14`) is running |
+
+## 14 December — four adoptions, six closed axes, and a measurement error that looked like a regression
+
+The night of 13/14 December ran fourteen posts. Four of them landed at the pillar, six were closed
+with a number, and one of the closures was a measurement error of our own making that is worth
+recording in full.
+
+### The adoptions
+
+**A714 — `varc::mv_c14`, `#pragma unroll 2` on the block loop.** The kernel is MLP-limited, not
+barrier- and not occupancy-limited: 34 VGPR put two blocks per CU, the live `4096x8192` shape runs
+4.25 rounds, and every block iteration carried four contiguous weight loads plus one `ds_read_b128`
+— the wave could hold exactly one iteration in flight. Unrolling by two doubled that in flight:
+SYNTH **−0.9 to −8.5 % on 6/6 shapes**, the pillar **26.7325 → 26.3085 ms/token (−1.53 %, 3/3
+pairs)**, production **19.2608 → 19.0078 ms (−1.31 %, 2/2)** with `text_sha 73d149ab` in 6/6
+bit-exact, canon **19.4575 ms/token = 51.39 tok/s**. One line, `git revert`-able. VGPR 34 → 44,
+LDS unchanged at 8,196, scratch 0. Three other levers were priced and rejected in the same
+bake-off: 16-lane sub-warp **+15 to +31 %** (and lossy, `max_abs_diff` 0.003-0.009), `__mul24`
+±2 % with a flipping sign, 32-block chunks **+29 to +61 %**.
+
+**A715 — `moe_gate_up<22,16>`, the next k-iteration's `q4/s4` in flight.** The IQ2_S loader was
+prefetching the weights of the *current* row while the dot products of the previous one completed.
+Moving the fetch one row ahead (`rows_dot_iq2s_pf`, switch `MAYA_GLM_GU22_PF`, default on) gave
+SYNTH **−5.85 % at 64 VGPR / 0 spill** and the pillar **28.5748 → 28.4175 ms/token (−0.55 %, 3/3)**,
+`text_sha 73d149ab` in 12/12. The production stage stayed undecided that night: `SPEC_FOLLOW` did
+not pin the text in this window, which cost us the second acceptance stage until A737.
+
+**A718 — the 131K indexer was already in the tree.** At 131K tokens the extra cost had just been
+decomposed (A581): of **+12.41 ms** of kernel time, **73 %** was the DSA indexer (`dsa_score`
+6.945 + `dsa_select` 2.165), **24 %** attention on the selected set, KV and weights constant. In
+`src/kernels/cuda/glm_fast.cu` there were already **16 `dsa_score2` specialisations**, never
+measured at that point. `MAYA_GLM_DSA_SCORE2=rl1b2` is **3.895× faster** than the live kernel with
+identical scores *and* identical cells, and a four-pass rank select over the cards instead of one
+bitonic pass adds another **1.25×**. At the token: 131K pillar **41.89 → 36.63 ms (−12.6 %)**,
+131K production **31.27 → 27.02 ms (−13.6 %)** with the same text in all four runs, no FP16, no
+fdot2, no new kernel. The indexer fell from **9.196 to 3.69 ms/token (−60 %)**.
+
+**A719 — the TP3 fetch path was reading whole experts.** The posed hypothesis (replace foreground
+host syncs) was wrong: there are none — the device parks on a host-mapped flag, and the 90 host
+syncs per token are the TP collectives at 3.4 µs each (0.31 ms/token), not the 2.96 ms of fetch.
+What did land is smaller and real: `fast_read_part()` now reads only the member slice rows of
+gate/up (`f0*gu_row`, `gu_bytes`) instead of the whole expert, **−45 % bytes per miss**,
+**19.8355 → 19.7390 ms/token (−0.49 %, 7/7 positions, `text_sha` identical per position)**. Writing
+straight into the pinned slot instead was **+11 %** and is recorded, not adopted.
+
+### The axes that closed, with the number that closed them
+
+| Item | Atom | Verdict |
+|---|---|---|
+| A713 | prefill ring | **No silent cap**: `set_ring_override` does not exist in our 1.1.83; the ring follows the pinned share (≥ 90 % → 384) and on the GLM path a fixed 96-expert landing ring runs with **0.00 GB** of disk share, so it is not a disk ring at all |
+| A717 | prefill MoE | **Axis closed**: unpacking to FP16 alone costs more than half the current expert price, and gfx906 has **no FP16 tensor performance** — a batched BLAS cannot pay that back |
+| A720 | `GPU_PINNED_MIN_XFER_SIZE` | **String present, lever absent**: 0.0 % on SYNTH copies, −0.05 % prod, +0.21 % pillar, cold start 31.8-32.7 s against a 29.0 s gate. The threshold lives in the OpenCL DmaBlitManager (`hsaCopyStagedOrPinned`), not in the engine's `hipMemcpy` path |
+| A722 | `hc3` fusion | **No adoptable rebuild**: hc3 is 21 % launch, 22 % Sinkhorn tail, 14 % second barrier. Fewer barriers were **slower** (+8.7 %), replication was **12.6×** slower (24 MB of L2 traffic per call), and the bit-exact micro-variants sat inside the noise (−0.43 % / +0.25 %) |
+| A480 | `mv_shexp_mix` | **The gap was bookkeeping**: the atom's 6.77 ms is fully attributed to three call sites — F1 KDA projection **4.77 ms (70.2 %)**, F2 router+shared expert 1.72 ms, F3 DSA projection 0.26 ms. Earlier work had projected one of the three (1.68 ms), and four new mechanisms all came out slower |
+| A726 | IQ2_S encoder | **The clipping sweep already exists**: our encoder carries 19 candidate factors (0.847-1.22) and weighted least squares; widening the sweep to 101 points and 0.30-1.30 moves the weighted reconstruction error by **−0.35 %**. The paper's gain lives in the training step, not in the encoder |
+
+### The measurement that lied, and why it is in this file
+
+For a few hours this project believed it had an 11 % regression: the *same* binary `a363328b`
+measured **19.7040 ms** on 13 December and **21.9045 ms** on 14 December. The cause was not code and
+not the download that was running — it was the **workload**: the first number is free generation,
+the second is generation with `SPEC_FOLLOW` pinning a foreign 200-token continuation. Forcing the
+model onto someone else's tokens lowers draft acceptance and costs **8-11 %**.
+
+Over free generation the binaries sit at **19.7040** (`a363328b`, A705, median of three runs with a
+4.0 % spread), **19.4575** (`f0be05f4`, A714) and **20.0375** (`7b83718f`, A715) — 3 %, inside the
+known spread. The rule that follows is not "anchor per commit" but **"an anchor only with its
+mode"**: every token number carries build, mode (free / `SPEC_FOLLOW`) and window state, and a
+comparison across modes is a workload comparison, not a speed comparison.
+
+Two smaller process findings from the same night, both now tooling: a script that compares rocprof
+traces must compare **per call and only at equal call counts** (sums across traces with different
+token counts produced a "94 % faster" artefact, and a config difference appeared as "2.25× slower"
+at 882 against 42 calls); and a queue that removes finished lines can never report progress, so the
+dashboard counts finished posts from the append-only log instead.
