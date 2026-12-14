@@ -17,11 +17,16 @@ fi
 command -v cmake >/dev/null || { echo "!! cmake missing" >&2; exit 1; }
 
 echo "== ROCm $(/opt/rocm/bin/hipcc --version | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1), arch gfx906, jobs $JOBS"
+# Note: Maya has its own HIP targets (MAYA_ENABLE_HIP), independent of ggml's HIP backend - the
+# tree we run is configured with GGML_HIP=OFF and the kernels built by Maya's own .cu path.
+# These are the settings from the build directory the published numbers were measured with.
 cmake -S "$HERE" -B "$BUILD" \
       -DCMAKE_BUILD_TYPE=Release \
+      -DMAYA_ENABLE_HIP=ON \
       -DCMAKE_HIP_ARCHITECTURES=gfx906 \
+      -DCMAKE_HIP_PLATFORM=amd \
       -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++ \
-      -DGGML_HIP=ON -DGGML_NATIVE=ON
+      -DGGML_NATIVE=ON
 cmake --build "$BUILD" -j"$JOBS"
 
 echo
