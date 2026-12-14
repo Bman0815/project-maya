@@ -61,7 +61,8 @@ slowest decode column and 3.5× under its slowest prefill. Details: `docs/GFX906
 | first measurement on three cards (29 Nov 2026, before the decode work) | 34.92 | **28.6** |
 | the same build with the MTP drafter of that time | 27.00 | **37.0** |
 | this fork, 11 Dec 2026: layer split 15/15/15 + DFlash2 | 19.72 | 50.7 |
-| this fork, 14 Dec 2026: same layout, A714/A715/A718 in the engine | **19.46** | **51.4** |
+| this fork, 14 Dec 2026 (morning): A714/A715/A718 in the engine | 19.46 | 51.4 |
+| this fork, 14 Dec 2026 (evening): A715 taken back out, mv_c14 form dispatch | **18.05** | **55.4** |
 
 All three rows are the same three-stage split on the same three cards; what changed between them is
 the engine, not the hardware. The legend for every row: **prose prompt, 200-token answer,
