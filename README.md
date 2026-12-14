@@ -5,6 +5,20 @@ measured, patched, and with everything that did not work written down next to ev
 
 ---
 
+## The code is on `gfx906/mi50-1183`, not on this branch
+
+`main` tracks upstream and carries the measurement log (`docs/GFX906-ROADMAP.md`,
+`docs/GFX906-SETTINGS.md`). The **engine we run** — upstream v1.1.83 plus 44 files of gfx906 work —
+lives on a branch, because our kernels do not survive upstream's 1.1.93+ rebase:
+
+```bash
+git clone -b gfx906/mi50-1183 https://github.com/Bman0815/project-maya.git
+cd project-maya && cat MI50-GFX906.md     # build, run, the productive switch set
+```
+
+Note that several of the wins are **opt-in switches**; `profiles/mi50-3x32gb.env` carries the set we
+run, and starting without it costs more than 5 % of short-prompt speed and the whole 131K win.
+
 ## What this fork is
 
 Maya runs large MoE models on your own GPUs. This fork carries the changes and the measurements for
@@ -30,6 +44,10 @@ this is a like-for-like row:
 | layer split 15/15/15 on 3 cards | DFlash2 | **33.64** | **29.7** | **368 tokens/s** |
 | layer split 15/15/15 on 3 cards | none (AR) | 45.22 | 22.1 | 366 tokens/s |
 
+After the 14 December indexer work (A718) the 131k decode is **27.02 ms/token = 37.0 tokens/s** with
+the drafter and **36.63 ms/token** without it; the indexer fell from 9.20 to 3.69 ms/token, bit-exact
+(scores and selected cells identical, same text in all four runs).
+
 A long prompt does not slow the prefill down — it reads at 368 tokens/s against 235–330 tokens/s at
 8–22k, because the expert cache is warm after the first chunk. The decode pays the longer KV path
 once per *round*: production 19.56 → 33.64 ms, AR 29.46 → 45.22 ms. Against a 2× RTX A6000 entry at
@@ -42,7 +60,8 @@ slowest decode column and 3.5× under its slowest prefill. Details: `docs/GFX906
 |---|---:|---:|
 | first measurement on three cards (29 Nov 2026, before the decode work) | 34.92 | **28.6** |
 | the same build with the MTP drafter of that time | 27.00 | **37.0** |
-| this fork today: layer split 15/15/15 + DFlash2 | **19.72** | **50.7** |
+| this fork, 11 Dec 2026: layer split 15/15/15 + DFlash2 | 19.72 | 50.7 |
+| this fork, 14 Dec 2026: same layout, A714/A715/A718 in the engine | **19.46** | **51.4** |
 
 All three rows are the same three-stage split on the same three cards; what changed between them is
 the engine, not the hardware. The legend for every row: **prose prompt, 200-token answer,
