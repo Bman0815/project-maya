@@ -1021,6 +1021,33 @@ same, so the effect should carry over), and one unexplained 3.2 % gap between th
 Raw data: `run/kette/A464/{A464/w1.md, A464/w1/{map.json, patch_a464*.py, isa_a464.py, bench_a464.py,
 e2e_wait.sh, adopt_verify.sh}, atlas/A464-w1.json}`, box `/root/a464/`.
 
+## A687 — the A464 patch was never in the repo; it is now, and it pays on today's HEAD (−0.77 % AR)
+
+A471 found the process defect behind the A464 chapter above: `git log --all -S MAYA_GLM_DOWN_SER` returned
+zero hits. A464's flag and `__launch_bounds__(256, MINB)` were an uncommitted working-tree change and were
+dropped by the next rebuild, so the running binary carried only A675's `#pragma unroll 1` for `T == 18` and
+type 21 was untouched. A687 re-applied the mechanism on the HEAD of the day (`a9dcc3da`, four kernel commits
+past the `281bf040` the order named) and **committed it** (`cbcb1c59`, binary `1b156729`).
+
+What was left to win: type 18 was already a row chain twice over — A675's `unroll 1` in `rows_dot` and A692's
+`base + r*drb` (35 VGPR) — so the live delta is **type 21 plus the MINB=5 budget on both**. The switch is
+`MAYA_GLM_DOWN_SER` (default 5 = row chain + `__launch_bounds__(256,5)`; 0 = A/B arm; 1 = row chain alone).
+
+| | before | after | |
+|---|---|---|---|
+| LS-AR (split 15,30, no drafter), 1 process per arm, paired | 26.9165 / 26.9535 ms/token | **26.6710 / 26.7850** | **−0.2077 ms = −0.77 %**, ranges disjoint, text SHA `73d149ab` 6/6 |
+| LS-Prod (`SPEC=4`, DFlash2, `SPEC_FOLLOW`) | 21.5005 / 21.5395 | **21.3705 / 21.1875** | −0.2410 ms = −1.11 %, 2/2, SHA `3b93f748` 8/8 — direction only, the arms ran at different sclk |
+| base build from HEAD | — | md5 `a363328b` | identical to the then-running production binary → the build is deterministic |
+
+One measurement was discarded rather than argued away: a base run read 32.388 ms with card 2 at 1485 MHz
+instead of 1606 MHz (+21 % at an identical text SHA); it was repeated as B3. ISA was not re-dumped (the cmake
+build runs without `--save-temps`); the A464 table stands for the instantiation — `down<21>` at 47 VGPR,
+948 → 441 instructions, 0 B scratch.
+
+Raw data: `run/kette/A687/{A687/w1.md, A687/w1/{patch_a687.py, a687-glm_fast.patch, bench_a687.py, data/, log/},
+atlas/A687-w1.json}`, box `/root/a687/`.
+
+
 ## The per-kernel budget, and what a share is worth (A671, 12 Dec)
 
 Every item below was priced from one `rocprofv3` trace of the undrafted layer-split pillar instead of
