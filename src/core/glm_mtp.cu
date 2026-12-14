@@ -88,6 +88,12 @@ bool Glm5Model::mtp_decode_wanted(int dev, int n_parts, bool dsa) {
         return false;
     if (const char* q = getenv("MAYA_GLM_SEQS"); q != nullptr && std::atoi(q) > 1) return false;   // (--parallel)
     if (const char* d = getenv("MAYA_GLM_DFLASH"); d != nullptr && d[0] != '\0') return false;
+    // A285: tensor parallel drafts on the member that holds the head (member 0), the draft round without a collective
+    // (the NextN block is not cut - tp_cut falls through past n_layers), and the verify runs as one window over the
+    // whole group (window_tp, glm_tp.cu).  One switch (MAYA_GLM_TP_MTP) opens the load (glm_model.cu), this gate and
+    // the window.  Only the member with the head carries the block (mtp_il_ >= 0), so the other members' answer here
+    // costs nothing; MAYA_GLM_TP is read so that a layer split (also n_parts > 1) can never be taken for this.
+    if (n_parts > 1 && getenv("MAYA_GLM_TP") != nullptr && maya::platform::env_switch("MAYA_GLM_TP_MTP")) return true;
     if (const char* e = getenv("MAYA_GLM_MTP_DECODE")) return std::atoi(e) != 0 && n_parts == 1;
     // MAYA_GLM_EXPERT_HELPER=link: the lead (a discrete card) drafts with the MTP block, the glm-dsa models too - with
     // the helper's experts read in place its decode is faster with MTP (GLM-5.3-Flash +15..18 %, GLM-5.3 744B as well)

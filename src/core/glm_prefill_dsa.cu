@@ -110,7 +110,10 @@ std::string uncovered(const glmdsa::GlmDsaFast* dsa, int il) {
 }
 
 bool geometry_ok(const Glm5Geometry& g) {
-    if (g.arch != GlmArch::GlmDsa) return g.kv_lora == 512 && g.n_head % 16 == 0 && g.kda_head_dim == 128;
+    // A325: the Glm5Next prompt attention (gb::mla_attn, glm_batch.cu) tiles n_head in 16s and masks the last tile
+    // (ceil grid, clamped 16-head read window, store only for h < n_head).  A TP3 slice (64 heads as 20/22/22,
+    // glm_model.cu:3643) therefore passes; only fewer than one full tile (n_head < 16) has no window and stays out.
+    if (g.arch != GlmArch::GlmDsa) return g.kv_lora == 512 && g.n_head >= 16 && g.kda_head_dim == 128;
     return g.kv_lora > 0 && g.kv_lora <= 512 && g.kv_lora % 32 == 0 && (g.qk_rope == 0 || g.qk_rope == 64) &&
            g.n_head > 0 && g.n_head % 16 == 0 && g.idx_key > 0 && g.idx_key <= 128 && g.idx_top_k > 0 &&
            g.q_lora % 32 == 0 && g.q_lora <= 2048 && g.v_head % 32 == 0 && g.n_embd % 32 == 0 && g.n_embd <= 8192;

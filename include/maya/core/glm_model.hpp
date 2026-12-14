@@ -403,11 +403,20 @@ public:
         int h0 = 0, h1 = 0;
         std::vector<int> f0, f1;   // per layer (absolute index)
         bool head = false;
+        // A340: the vocabulary rows [hv0, hv1) of the output head this member computes (whole quant rows).  Member 0
+        // keeps the whole tensor for the drafter and computes the first block, so its rows start at 0.
+        int hv0 = 0, hv1 = 0;
     };
     TpSlice tp_;
     std::vector<std::unique_ptr<Glm5Model>> tp_peers_;
     struct GlmTpGroup* tpg_ = nullptr;   // the host side (owned by member 0)
     unsigned tp_seq_ = 0;             // this member's all-reduce count (the host counts the same)
+    // A340: the head split's pair (argmax_pair's index + value bits) and its pinned copy - a window's T rows, 2 ints
+    // a row; grown on first use, freed with the model
+    int *hp_pair_d_ = nullptr, *hp_pair_h_ = nullptr;
+    int hp_pair_n_ = 0;
+    bool tp_head_split() const;
+    bool tp_head_pair(int n_ints, std::string& err);
     bool tp_on() const { return tp_.n > 1; }
     bool load_pack_tp(const std::string& pack_dir, int64_t max_ctx, const std::vector<int>& devs, std::string& err);
     bool tp_plan(const std::string& pack_dir, int n, std::vector<TpSlice>& out, std::string& err);
@@ -418,6 +427,9 @@ public:
     };
     TpCut tp_cut(const std::string& name) const;
     void tp_all_reduce(float* buf, cudaStream_t s);
+    void tp_all_reduce_n(float* buf, int n, cudaStream_t s);   // A285: the window's T rows (n = T * n_embd floats)
+    static bool tp_mtp_switch();                              // A285: MAYA_GLM_TP_MTP - the TP MTP arm's one switch
+    bool tp_window_commit(int n_keep, std::string& err);       // A285: window_commit on every member (glm_tp.cu)
     bool fast_token_tp(int32_t token, std::string& err);
     void tp_destroy();
     // parallel split load: parts take the RAM budget in part order, then pin their RAM tiers in part order too
@@ -1056,6 +1068,12 @@ public:
     /// position at +T; window_commit(n) keeps the first n tokens (1 <= T <= kWinMax).
     bool window(const int32_t* tokens, int T, int32_t* out, std::string& err,
                 const maya::kernels::SamplerParams* sp = nullptr);
+    /// A285: the same window over a TENSOR-PARALLEL group (MAYA_GLM_TP=3): every member runs its slice of the layers
+    /// for all T rows at once, the mixer and FFN halves of each layer are summed over the group (T * n_embd floats a
+    /// collective, 2 a layer), the head and the picks sit on the member with the head, and window_commit replays each
+    /// member's own recurrent state.  window() hands over here by itself when tp_on().
+    bool window_tp(const int32_t* tokens, int T, int32_t* out, std::string& err,
+                   const maya::kernels::SamplerParams* sp = nullptr);
     /// The same window PIPELINED over a split: the tokens go through the token path one after another, each part
     /// starting token t + 1 as soon as it has handed token t on, so the parts work on different tokens at once (a
     /// window costs about one token's pass plus (T - 1) of the slowest part's, where window() runs the parts one after
@@ -1197,6 +1215,17 @@ public:
     /// left; no logits.  false with `err` empty when the fast path has no prompt path (feed them to forward()).
     bool prefill(const std::vector<int32_t>& tokens, std::string& err, int32_t next_token = -1);
     bool prefill_run(const std::vector<int32_t>& tokens, std::string& err);   // prefill() between lend and return
+    // A296: the same prompt path over a tensor-parallel group - every member holds every layer sliced, so the members
+    // read the chunk at once and the driver sums the two half-layer results per layer (tp_all_reduce_n, glm_tp.cu)
+    bool prefill_run_tp(const std::vector<int32_t>& tokens, std::string& err);
+    // (its group side, glm_tp.cu: the slots' size, one collective, the members at once, a broken group)
+    bool tp_prefill_ready() const;
+    bool tp_prefill_room(size_t n_fl);
+    bool tp_prefill_reduce(int n_fl);
+    void tp_prefill_run(std::vector<Glm5Model*>& M, const std::function<bool(Glm5Model*, int)>& body,
+                        std::vector<std::string>& errs);
+    void tp_prefill_wait();
+    void tp_prefill_break();
     bool prefill_stream_early(int64_t p0, int T, int chunk, bool pipelined, std::string& err);   // glm-dsa B9.9
     int prefill_chunk() const;                             // tokens per chunk (0: no prompt path)
     /// Called (from any thread) when a chunk has gone through every layer: (positions done, total); false cancels

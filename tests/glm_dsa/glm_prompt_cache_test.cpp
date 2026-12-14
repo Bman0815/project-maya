@@ -94,13 +94,14 @@ struct Fake {
     }
 };
 
-StoreConfig conf(const std::string& dir, const std::string& id = "model-A fp=1,2,3") {
+StoreConfig conf(const std::string& dir, const std::string& id = "model-A fp=1,2,3", bool exact = false) {
     StoreConfig c;
     c.dir = dir;
     c.cap_bytes = 1ull << 30;
     c.max_entries = 16;
     c.min_tokens = 64;
     c.identity = id;
+    c.exact_entries = exact;
     return c;
 }
 
@@ -181,6 +182,43 @@ void test_store(const std::string& dir) {
     E2[1500] = -7;
     const Store::Match me = s.lookup(E2);
     check(me.lcp == 1500 && me.restore == 1499, "diverging at 1500 inside block 5: lcp 1500, restore 1499");
+}
+
+// A236: exact_entries — glm5-next (34 KDA layers) restores whole entries only: the recurrent state stored at the
+// entry's end cannot stand under a shorter prefix (it neither is in the file nor can be recomputed).
+void test_exact(const std::string& dir) {
+    std::printf("[3b. exact_entries: a recurrent state restores whole entries only]\n");
+    fs::remove_all(dir);
+    std::string log, err;
+    Store s;
+    check(s.open(conf(dir, "model-flash fp=1", true), log) && s.config().exact_entries, "opens with exact_entries");
+    Fake m;
+    const std::vector<int32_t> sys = seq(2000, 100);              // a shared system prompt
+    const std::vector<int32_t> A = cat(sys, seq(600, 50000));     // 2600 tokens: the snapshot of a 2601-token prompt
+    m.state = A;
+    bool stored = false;
+    check(s.put(A, m.save(), err, &stored) && stored && s.entries().size() == 1, "stores A (2600 tokens)");
+    // the prompt A was taken from (A + its last token): the whole entry
+    const std::vector<int32_t> A1 = cat(A, {424242});
+    const Store::Match w = s.lookup(A1);
+    check(w.idx >= 0 && w.restore == A.size(),
+          "the prompt A came from (A + 1 token): the whole entry, " + std::to_string(A.size()));
+    // a new chat sharing the 2000-token system prompt: a partial restore is refused, not wrongly taken
+    const std::vector<int32_t> C = cat(sys, seq(50, 70000));
+    check(s.lookup(C).idx < 0, "a new chat sharing the system prompt: nothing (2000 would be A's end state)");
+    check(s.take(C, m.load(), err) == 0 && m.loads == 0 && s.entries().size() == 1,
+          "take(): no load attempted, the entry stays (a refusal must not drop it)");
+    // a prompt that IS the entry: restore_len gives n_entry - 1 (one token to forward) -> refused as well
+    check(s.lookup(A).idx < 0, "a prompt that is the entry itself (no token left to forward): nothing");
+    // continuing A: the whole entry
+    const std::vector<int32_t> A2 = cat(A, seq(30, 80000));
+    m.restored.clear();
+    const size_t got = s.take(A2, m.load(), err);
+    check(got == A.size() && m.restored == A, "A's next turn: the whole entry restored");
+    // without the flag the same lookups take the partial restores (the glm-dsa behaviour, unchanged)
+    Store d;
+    check(d.open(conf(dir, "model-flash fp=1"), log) && !d.config().exact_entries, "the same store without it");
+    check(d.lookup(C).idx >= 0 && d.lookup(C).restore == 1999, "without it: the shared system prompt, restore 1999");
 }
 
 void test_lru(const std::string& dir) {
@@ -360,6 +398,7 @@ int main() {
     test_hash();
     test_restore_len();
     test_store(base + "/a");
+    test_exact(base + "/a2");
     test_lru(base + "/b");
     test_refusal(base + "/c");
     test_foreign_caps(base + "/e");

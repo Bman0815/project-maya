@@ -350,7 +350,9 @@ bool run_window(int gu_type, int dn_type, bool parity_only, hipStream_t s) {
     bool ok = true;
     int n_cases = 0, n_bad = 0;
     for (int c = 0; c < (parity_only ? 48 : 12); ++c) {
-        const int T = 2 + c % 3, k = (c / 3) % 2 ? 8 : 5;
+        // A288: the third k is the TP3 width (k = 3) - the MULTI down then takes S = 2 row slots per expert,
+        // and this loop compares it against the token path (S = 1) and the dedup kernel bit for bit
+        const int T = 2 + c % 3, k = (c / 3) % 3 == 0 ? 8 : (c / 3) % 3 == 1 ? 5 : 3;
         const bool use_shared = c % 4 == 3, zeros = c % 5 == 4;
         const double share = c % 6 == 0 ? 0.0 : c % 6 == 1 ? 1.0 : 0.35;
         int ne[WT] = {k, k, k, k}, cf[WT] = {0, 0, 0, 0};

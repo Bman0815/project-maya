@@ -3010,15 +3010,16 @@ __global__ void __launch_bounds__(256) dfly_expand_keys_kernel(const int* __rest
     }
     if (lane == 31) s_warp[wp] = ia;
     __syncthreads();
-    if (tid < 8) {
-        int wa = s_warp[tid];
-#pragma unroll
-        for (int o = 1; o < 8; o <<= 1) {
-            const int pa = __shfl_up_sync(0xffu, wa, o);
-            if (tid >= o) wa += pa;
+    // A240: the 8 warp sums serially (one thread, 8 adds) - the 8-lane __shfl_up_sync(0xffu, ...) was the
+    // only construct of this kernel that assumes 32-wide wavefronts; on gfx906 a wave is 64 lanes.
+    if (tid == 0) {
+        int acc = 0;
+        for (int w = 0; w < 8; ++w) {
+            const int t = s_warp[w];
+            s_warp[w] = acc;
+            acc += t;
         }
-        if (tid == 7) s_total = wa;
-        s_warp[tid] = wa - s_warp[tid];
+        s_total = acc;
     }
     __syncthreads();
     int off = s_warp[wp] + ia - cnt;

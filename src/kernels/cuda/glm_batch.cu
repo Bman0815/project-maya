@@ -703,8 +703,39 @@ __global__ void __launch_bounds__(1024) dsa_select_kernel(const float* __restric
 // same values): 34 KB, under the 48 KB every card gives without an opt-in - F32 rows (66 KB) were over Turing's
 // 64 KB, and every launch failed there (issue #8).
 constexpr int MB_HG = 16, MB_CH = 32;
-constexpr size_t kF32Smem = (size_t) MB_CH * 512 * sizeof(uint16_t) + (size_t) MB_HG * MB_CH * sizeof(float);
+constexpr size_t kF32Smem = (size_t) MB_CH * 512 * sizeof(uint16_t) + (size_t) MB_HG * MB_CH * sizeof(float) +
+                            (size_t) MB_HG * MB_CH * sizeof(__half);   // d189: p in halves for the PV pairs
 static_assert(kF32Smem <= 48 * 1024, "the F32 prompt attention must fit the default 48 KB of shared memory");
+// A325: a partial head tile.  TP3 slices GLM-5.3's 64 heads as 20/22/22 (glm_model.cu:3643 sets g_.n_head to the
+// slice), so the prompt attention's grid.y is ceil(n_head / 16) and the last tile is short.  The kernels keep their
+// 16-head geometry and read a FULL 16-head window that lies inside the tensor - the tile base is clamped to
+// n_head - 16 - while each block stores only the heads it owns ([h0, h0 + 16) & [0, n_head)).  n_head % 16 == 0:
+// base == h0 and every head is owned, so the arithmetic and every store index are the reference's (bit-exact).
+// n_head < 16 has no full window: the host gates refuse it (n_head >= 16), which is all a slice needs.
+__device__ __host__ inline int mb_tile_base(int h0, int hg, int n_head) {
+    return (h0 + hg <= n_head) ? h0 : (n_head >= hg ? n_head - hg : 0);
+}
+__device__ __host__ inline bool mb_head_owned(int h, int h0, int n_head) { return h >= h0 && h < n_head; }
+// d186: the QK inner loop's fdot2 form.  Q is FLOAT (q_abs) - rounded to half ONCE per (block, warp, head) at load,
+// never per cell - and the cache's halves are read as pairs where they lie (sL[s*KV + 2*lane + 64*jj], 4-byte aligned
+// since KV % 32 == 0), so a cell's 16 h2f + 32 fma become 8 pair loads + 16 v_dot2_f32_f16, and ONE cache pair feeds
+// both heads of the warp.  MAYA_GLMD_PF_ATTN=fdot2 selects it; the default f32 is the arithmetic above, unchanged.
+// Off gfx906 (CUDA builds, other AMD devices) mb_dot2 is the same two h2f+fma, so a request cannot change a result.
+#if defined(__HIP__) && defined(__gfx906__)
+#define MAYA_MB_HAS_DOT2 1
+#else
+#define MAYA_MB_HAS_DOT2 0
+#endif
+__device__ __forceinline__ float mb_dot2(const __half2 q, const __half2 k, const float d) {
+#if MAYA_MB_HAS_DOT2
+    return __builtin_amdgcn_fdot2(q, k, d, false);
+#else
+    const float2 qf = __half22float2(q), kf = __half22float2(k);
+    return d + qf.x * kf.x + qf.y * kf.y;
+#endif
+}
+
+template <bool DOT2, bool PVDOT2 = false>
 __global__ void __launch_bounds__(256) mla_attn_kernel(const float* __restrict__ q_abs, const uint16_t* __restrict__ lat,
                                                        const int* __restrict__ cells_all, const int* __restrict__ n_sel_arr,
                                                        int n_sel_max, int n_head, float scale, float* __restrict__ ctx, bool q8) {
@@ -712,18 +743,29 @@ __global__ void __launch_bounds__(256) mla_attn_kernel(const float* __restrict__
     extern __shared__ float sm[];
     uint16_t* sL = (uint16_t*) sm;   // MB_CH x KV, FP16
     float* sP = sm + MB_CH * KV / 2; // MB_HG x MB_CH
+    __half* sPh = (__half*) (sP + MB_HG * MB_CH);   // d189 PVDOT2: the same exp() as halves for v_dot2 pairs
     __shared__ float s_m[MB_HG], s_l[MB_HG], s_scale[MB_HG];
     __shared__ int s_cell[MB_CH];
     const int t = blockIdx.x, h0 = blockIdx.y * MB_HG, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int hr = mb_tile_base(h0, MB_HG, n_head);   // A325: the 16-head read window (== h0 when n_head % 16 == 0)
     const int ns = n_sel_arr[t];
     const int* cl = cells_all + (size_t) t * n_sel_max;
     float q0[16], q1[16];
+    __half2 q0h[8], q1h[8];   // DOT2: the same Q as half pairs at 2*lane + 64*jj (one rounding per head, at load)
     {
-        const float* qa = q_abs + ((size_t) t * n_head + h0 + 2 * warp) * KV;
+        const float* qa = q_abs + ((size_t) t * n_head + hr + 2 * warp) * KV;
 #pragma unroll
         for (int j = 0; j < 16; ++j) {
             q0[j] = qa[lane + 32 * j];
             q1[j] = qa[KV + lane + 32 * j];
+        }
+        if constexpr (DOT2) {
+#pragma unroll
+            for (int jj = 0; jj < 8; ++jj) {
+                const int p = 2 * lane + 64 * jj;
+                q0h[jj] = __halves2half2(__float2half_rn(qa[p]), __float2half_rn(qa[p + 1]));
+                q1h[jj] = __halves2half2(__float2half_rn(qa[KV + p]), __float2half_rn(qa[KV + p + 1]));
+            }
         }
     }
     float acc0[MB_HG], acc1[MB_HG];
@@ -747,11 +789,21 @@ __global__ void __launch_bounds__(256) mla_attn_kernel(const float* __restrict__
         __syncthreads();
         for (int s = 0; s < MB_CH; ++s) {
             float a0 = 0.0f, a1 = 0.0f;
+            if constexpr (DOT2) {
+                // one cache pair -> both heads of the warp: 8 v_dot2_f32_f16 each instead of 16 h2f + 32 fma
 #pragma unroll
-            for (int j = 0; j < 16; ++j) {
-                const float l = lat_f(sL[s * KV + lane + 32 * j]);
-                a0 += q0[j] * l;
-                a1 += q1[j] * l;
+                for (int jj = 0; jj < 8; ++jj) {
+                    const __half2 k2 = *reinterpret_cast<const __half2*>(&sL[s * KV + 2 * lane + 64 * jj]);
+                    a0 = mb_dot2(q0h[jj], k2, a0);
+                    a1 = mb_dot2(q1h[jj], k2, a1);
+                }
+            } else {
+#pragma unroll
+                for (int j = 0; j < 16; ++j) {
+                    const float l = lat_f(sL[s * KV + lane + 32 * j]);
+                    a0 += q0[j] * l;
+                    a1 += q1[j] * l;
+                }
             }
             a0 = warp_sum(a0);
             a1 = warp_sum(a1);
@@ -771,6 +823,7 @@ __global__ void __launch_bounds__(256) mla_attn_kernel(const float* __restrict__
             const float e = (v == -INFINITY) ? 0.0f : expf(v - m_new);
             const float l = warp_sum(e);
             sP[h * MB_CH + lane] = e;
+            if constexpr (PVDOT2) sPh[h * MB_CH + lane] = __float2half_rn(e);
             __syncwarp();
             if (lane == 0) {
                 const float sc = (m_old == -INFINITY) ? 0.0f : expf(m_old - m_new);
@@ -786,22 +839,41 @@ __global__ void __launch_bounds__(256) mla_attn_kernel(const float* __restrict__
             acc0[hh] *= sc;
             acc1[hh] *= sc;
         }
-        for (int s = 0; s < MB_CH; ++s) {
-            const float l0 = lat_f(sL[s * KV + tid]), l1 = lat_f(sL[s * KV + tid + 256]);
+        if constexpr (PVDOT2) {
+            // d189: two cells per v_dot2_f32_f16.  p is the softmax's exp() rounded to half once per chunk (sPh),
+            // the latent pair is packed from the two shared halves this thread owns; acc0/acc1 stay per head, F32.
+            // the cell loop stays rolled like the f32 one: 16x unrolled it doubled the kernel's code.
+            for (int s = 0; s < MB_CH; s += 2) {
+                const __half2 l0 = __halves2half2(__ushort_as_half(sL[s * KV + tid]),
+                                                  __ushort_as_half(sL[(s + 1) * KV + tid]));
+                const __half2 l1 = __halves2half2(__ushort_as_half(sL[s * KV + tid + 256]),
+                                                  __ushort_as_half(sL[(s + 1) * KV + tid + 256]));
 #pragma unroll
-            for (int hh = 0; hh < MB_HG; ++hh) {
-                const float p = sP[hh * MB_CH + s];
-                acc0[hh] += p * l0;
-                acc1[hh] += p * l1;
+                for (int hh = 0; hh < MB_HG; ++hh) {
+                    const __half2 p = *reinterpret_cast<const __half2*>(&sPh[hh * MB_CH + s]);
+                    acc0[hh] = mb_dot2(p, l0, acc0[hh]);
+                    acc1[hh] = mb_dot2(p, l1, acc1[hh]);
+                }
+            }
+        } else {
+            for (int s = 0; s < MB_CH; ++s) {
+                const float l0 = lat_f(sL[s * KV + tid]), l1 = lat_f(sL[s * KV + tid + 256]);
+#pragma unroll
+                for (int hh = 0; hh < MB_HG; ++hh) {
+                    const float p = sP[hh * MB_CH + s];
+                    acc0[hh] += p * l0;
+                    acc1[hh] += p * l1;
+                }
             }
         }
     }
     __syncthreads();
 #pragma unroll
     for (int hh = 0; hh < MB_HG; ++hh) {
+        if (!mb_head_owned(hr + hh, h0, n_head)) continue;   // A325: the partial tile's unused heads (never here at % 16 == 0)
         const float L = s_l[hh];
         const float inv = L > 0.0f ? 1.0f / L : 0.0f;
-        float* o = ctx + ((size_t) t * n_head + h0 + hh) * KV;
+        float* o = ctx + ((size_t) t * n_head + hr + hh) * KV;
         o[tid] = acc0[hh] * inv;
         o[tid + 256] = acc1[hh] * inv;
     }
@@ -1675,9 +1747,10 @@ __global__ void __launch_bounds__(256) mla_attn_wmma_kernel(const _Float16* __re
     __shared__ float s_m[HW_HG], s_l[HW_HG], s_sc[HW_HG];
     __shared__ int s_cell[HW_CH];
     const int t = blockIdx.x, h0 = blockIdx.y * HW_HG, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int hr = mb_tile_base(h0, HW_HG, n_head);   // A325: the 16-head read window (== h0 when n_head % 16 == 0)
     const int ns = n_sel_arr[t];
     const int* cl = cells_all + (size_t) t * n_sel_max;
-    const _Float16* qa = q16 + ((size_t) t * n_head + h0) * KV;
+    const _Float16* qa = q16 + ((size_t) t * n_head + hr) * KV;
     for (int i = tid; i < HW_HG * KV; i += blockDim.x) sO[i] = 0.0f;
     if (tid < HW_HG) {
         s_m[tid] = -INFINITY;
@@ -1762,10 +1835,11 @@ __global__ void __launch_bounds__(256) mla_attn_wmma_kernel(const _Float16* __re
         }
     }
     __syncthreads();
-    float* o = ctx + ((size_t) t * n_head + h0) * KV;
     for (int i = tid; i < HW_HG * KV; i += blockDim.x) {
-        const float L = s_l[i / KV];
-        o[i] = L > 0.0f ? sO[i] / L : 0.0f;
+        const int r = i / KV;
+        if (!mb_head_owned(hr + r, h0, n_head)) continue;   // A325: the partial tile's unused heads (never here at % 16 == 0)
+        const float L = s_l[r];
+        ctx[((size_t) t * n_head + hr + r) * KV + (i - r * KV)] = L > 0.0f ? sO[i] / L : 0.0f;
     }
 #endif
 }
@@ -1812,8 +1886,9 @@ __global__ void __launch_bounds__(256) mla_attn_wmma2_kernel(
     __shared__ int cells[16];
     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, l16 = lane & 15, hi = lane >> 4;
     const int t = blockIdx.x, h0 = blockIdx.y * 16, ns = n_sel_arr[t];
+    const int hr = mb_tile_base(h0, 16, n_head);   // A325: the 16-head read window (== h0 when n_head % 16 == 0)
     const int* cl = cells_all + (size_t)t * n_sel_max;
-    const float* qr = q_abs + ((size_t)t * n_head + h0 + l16) * 512 + wave * 64;
+    const float* qr = q_abs + ((size_t)t * n_head + hr + l16) * 512 + wave * 64;
     float mx = 0;
 #pragma unroll
     for (int k = 0; k < 64; ++k) mx = fmaxf(mx, fabsf(qr[k]));
@@ -1896,8 +1971,9 @@ __global__ void __launch_bounds__(256) mla_attn_wmma2_kernel(
             // Keep all matrix lanes live before the output mask/normalization.
             asm volatile("" :: "v"(acc[nt][i]));
             const int r = mla2_wmma_row(i, hi);
+            if (!mb_head_owned(hr + r, h0, n_head)) continue;   // A325: the partial tile's unused heads
             const float inv = denom[r] > 0 ? 1 / denom[r] : 0;
-            ctx[((size_t)t * n_head + h0 + r) * 512 + wave * 64 + nt * 16 + l16] = acc[nt][i] * inv;
+            ctx[((size_t)t * n_head + hr + r) * 512 + wave * 64 + nt * 16 + l16] = acc[nt][i] * inv;
         }
 }
 
@@ -2500,15 +2576,54 @@ bool mla_decode_v70(const float* q_abs, const uint16_t* lat, const int* cells, i
 #endif
 }
 
+// d186: MAYA_GLMD_PF_ATTN = f32 (default) | fdot2 - the QK inner loop's form in mla_attn_kernel.  Read once per
+// process; the line is the arm's proof in the engine log (this kernel, not glmd_batch.cu's mla_prompt_f32, is the
+// prompt attention of the --glm-pack prefill: MAYA_GLM_PREFILL_ATTN's F32 path).
+static bool mla_attn_dot2() {
+    static const bool on = [] {
+        const char* v = std::getenv("MAYA_GLMD_PF_ATTN");
+        const bool fdot2 = v != nullptr && (std::strcmp(v, "fdot2") == 0 || std::atoi(v) == 1);
+#if !MAYA_MB_HAS_DOT2
+        if (fdot2)
+            std::fprintf(stderr, "glm_batch mla_attn: MAYA_GLMD_PF_ATTN=fdot2 on a target without v_dot2_f32_f16 - "
+                                 "the f32 inner loop runs\n");
+#endif
+        std::fprintf(stderr, "glm_batch mla_attn: QK inner loop %s (MAYA_GLMD_PF_ATTN=%s)\n",
+                     fdot2 ? "v_dot2_f32_f16" : "f32: h2f + fma", v != nullptr ? v : "unset");
+        return fdot2;
+    }();
+    return on;
+}
+
+// d189: MAYA_GLMD_PF_PV = f32 (default) | fdot2 - the PV (context) inner loop of mla_attn_kernel.  Independent of
+// the QK switch above; read once per process, the line is the arm's proof in the engine log.
+static bool mla_attn_pv_dot2() {
+    static const bool on = [] {
+        const char* v = std::getenv("MAYA_GLMD_PF_PV");
+        const bool fdot2 = v != nullptr && (std::strcmp(v, "fdot2") == 0 || std::atoi(v) == 1);
+#if !MAYA_MB_HAS_DOT2
+        if (fdot2)
+            std::fprintf(stderr, "glm_batch mla_attn: MAYA_GLMD_PF_PV=fdot2 on a target without v_dot2_f32_f16 - "
+                                 "the f32 PV loop runs\n");
+#endif
+        std::fprintf(stderr, "glm_batch mla_attn: PV inner loop %s (MAYA_GLMD_PF_PV=%s)\n",
+                     fdot2 ? "v_dot2_f32_f16 cell pairs" : "f32: h2f + fma", v != nullptr ? v : "unset");
+        return fdot2;
+    }();
+    return on;
+}
+
 void mla_attn(const float* q_abs, const uint16_t* lat, const int* cells, const int* n_sel, int n_sel_max, int n_head,
               int kv_lora, float scale, int T, float* ctx, cudaStream_t s, bool lat_q8) {
     if (T <= 0) return;
-    if (kv_lora != 512 || n_head % MB_HG != 0) {
+    // A325: n_head >= 16 - a partial head tile is allowed (ceil grid, masking in the kernel); below one full
+    // 16-head window there is no clamped read tile, so it stays refused.
+    if (kv_lora != 512 || n_head < MB_HG) {
         std::fprintf(stderr, "glm_batch mla_attn: kv_lora %d / n_head %d unsupported\n", kv_lora, n_head);
         g_errors.fetch_add(1, std::memory_order_relaxed);
         return;
     }
-    const dim3 grid((unsigned) T, (unsigned) (n_head / MB_HG));
+    const dim3 grid((unsigned) T, (unsigned) ((n_head + MB_HG - 1) / MB_HG));
 #if !defined(MAYA_USE_HIP)
     // per device, the prompt attention kernel: 0 not chosen yet, 1 tensor cores with O in shared memory (91 KB: Volta,
     // and Ampere+ with MAYA_GLM_PREFILL_ATTN=wmma), 2 tensor cores with O in registers (58 KB: Turing, sm_75 - its
@@ -2597,7 +2712,7 @@ void mla_attn(const float* q_abs, const uint16_t* lat, const int* cells, const i
             const size_t n = (size_t) T * n_head * 512;
             float* ref = nullptr;
             if (cudaMalloc(&ref, n * sizeof(float)) == cudaSuccess) {
-                mla_attn_kernel<<<grid, 256, kF32Smem, s>>>(q_abs, lat, cells, n_sel, n_sel_max, n_head, scale, ref, lat_q8);
+                mla_attn_kernel<false><<<grid, 256, kF32Smem, s>>>(q_abs, lat, cells, n_sel, n_sel_max, n_head, scale, ref, lat_q8);
                 std::vector<float> A(n), B(n);
                 cudaStreamSynchronize(s);
                 cudaMemcpy(A.data(), ctx, n * sizeof(float), cudaMemcpyDeviceToHost);
@@ -2623,7 +2738,11 @@ void mla_attn(const float* q_abs, const uint16_t* lat, const int* cells, const i
         return;
     }
 #endif
-    mla_attn_kernel<<<grid, 256, kF32Smem, s>>>(q_abs, lat, cells, n_sel, n_sel_max, n_head, scale, ctx, lat_q8);
+    const bool qk2 = mla_attn_dot2(), pv2 = mla_attn_pv_dot2();
+    if (qk2 && pv2) mla_attn_kernel<true, true><<<grid, 256, kF32Smem, s>>>(q_abs, lat, cells, n_sel, n_sel_max, n_head, scale, ctx, lat_q8);
+    else if (qk2) mla_attn_kernel<true, false><<<grid, 256, kF32Smem, s>>>(q_abs, lat, cells, n_sel, n_sel_max, n_head, scale, ctx, lat_q8);
+    else if (pv2) mla_attn_kernel<false, true><<<grid, 256, kF32Smem, s>>>(q_abs, lat, cells, n_sel, n_sel_max, n_head, scale, ctx, lat_q8);
+    else mla_attn_kernel<false, false><<<grid, 256, kF32Smem, s>>>(q_abs, lat, cells, n_sel, n_sel_max, n_head, scale, ctx, lat_q8);
     check("mla_attn");
 }
 
@@ -2631,13 +2750,13 @@ void mla_attn(const float* q_abs, const uint16_t* lat, const int* cells, const i
 void mla_attn_f16q(const uint16_t* q16, const uint16_t* lat, const int* cells, const int* n_sel, int n_sel_max,
                    int n_head, int kv_lora, float scale, int T, float* ctx, cudaStream_t s, bool lat_q8) {
     if (T <= 0) return;
-    if (kv_lora != 512 || n_head % HW_HG != 0) {
+    if (kv_lora != 512 || n_head < HW_HG) {   // A325: partial head tiles allowed (ceil grid, masked store)
         std::fprintf(stderr, "glm_batch mla_attn_f16q: kv_lora %d / n_head %d unsupported\n", kv_lora, n_head);
         g_errors.fetch_add(1, std::memory_order_relaxed);
         return;
     }
     // kHwSmem is below the 64 KiB a workgroup may take without opting in
-    const dim3 grid((unsigned) T, (unsigned) (n_head / HW_HG));
+    const dim3 grid((unsigned) T, (unsigned) ((n_head + HW_HG - 1) / HW_HG));
     mla_attn_wmma_kernel<<<grid, 256, kHwSmem, s>>>((const _Float16*) q16, lat, cells, n_sel, n_sel_max, n_head, scale, ctx,
                                                     lat_q8);
     check("mla_attn_wmma");
@@ -2649,12 +2768,12 @@ bool mla_wmma2_default() { const int a = mla_wmma2_arch(); return a == 1 || a ==
 void mla_attn_wmma2(const float* q_abs, const uint16_t* lat, const int* cells, const int* n_sel, int n_sel_max,
                     int n_head, int kv_lora, float scale, int T, float* ctx, cudaStream_t s, bool lat_q8) {
     if (T <= 0) return;
-    if (kv_lora != 512 || n_head % 16 != 0) {
+    if (kv_lora != 512 || n_head < 16) {   // A325: partial head tiles allowed (ceil grid, masked store)
         std::fprintf(stderr, "glm_batch mla_attn_wmma2: kv_lora %d / n_head %d unsupported\n", kv_lora, n_head);
         g_errors.fetch_add(1, std::memory_order_relaxed);
         return;
     }
-    const dim3 grid((unsigned) T, (unsigned) (n_head / 16));
+    const dim3 grid((unsigned) T, (unsigned) ((n_head + 15) / 16));
     mla_attn_wmma2_kernel<<<grid, 256, 0, s>>>(q_abs, lat, cells, n_sel, n_sel_max, n_head, scale, ctx, lat_q8);
     check("mla_attn_wmma2");
 }

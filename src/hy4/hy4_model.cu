@@ -3464,6 +3464,9 @@ struct Model::Impl {
         l.H = h1 - h0;
         l.swa = g.swa[(size_t) il] != 0;
         l.ix = !l.swa && g.indexer[(size_t) il] != 0 && g.ix_top_k > 0;
+        if (std::getenv("HY4_DBG_A240") && (il == 25 || il == 41))
+            std::fprintf(stderr, "A240DBG load_layer il=%d swa=%d ix=%d indexer=%d topk=%d gpu=%d\n", il, (int) l.swa,
+                         (int) l.ix, (int) g.indexer[(size_t) il], g.ix_top_k, l.gpu);
         l.dense = !(il >= g.n_layer) && il < g.n_dense_lead;
         l.base = l.swa ? g.rope_base_swa : g.rope_base;
         if (!l.swa && !l.ix) {
@@ -4514,6 +4517,15 @@ struct Model::Impl {
             std::snprintf(buf, sizeof buf, "INFO the MTP block (drafts): its BF16 matrices rounded to Q8_0%s in %.1f s",
                           mtp_q4k_on() ? ", its routed experts to Q4_K (HY4_MTP_Q4K)" : "", now_s() - tm);
             info.push_back(buf);
+        }
+        if (std::getenv("HY4_DBG_A240")) {
+            int nix = 0;
+            for (const Layer& q : L) nix += q.ix ? 1 : 0;
+            std::fprintf(stderr, "A240DBG L.size=%zu ix_layers=%d tp=%d head_gpu=%d\n", L.size(), nix, tp, head_gpu);
+            for (int il : {25, 29, 33, 37, 41})
+                std::fprintf(stderr, "A240DBG after-load L[%d] swa=%d ix=%d ring=%d gpu=%d il=%d\n", il,
+                             (int) L[(size_t) il].swa, (int) L[(size_t) il].ix, L[(size_t) il].ring, L[(size_t) il].gpu,
+                             L[(size_t) il].il);
         }
         if (o.dfly2 && !dfly_load(err)) return false;
         if (g.n_mtp == 0 && !o.dfly2)   // (a set without the MTP block - the public release's layout: every token by the model itself)
@@ -8371,14 +8383,27 @@ struct Model::Impl {
         // (a layout the drafter does not run in yet: no drafts, said so - the model itself is unchanged)
         std::string why;
         if (tp > 1) why = "tensor parallel";
+        // (A240: read the trunk layers that were LOADED - in tensor parallel that is the members' set, lane_layers()
+        //  (TL[0]); L is only the plan's stub there (L.assign in the tp plan sets il / dense / gpu, never ix), so the
+        //  old gate failed with "layer 25 is no indexed layer" although the pack says indexer[25]=1, ix_top_k=2048.
+        //  With TP the drafter is declined anyway (why = "tensor parallel", below) - a message, not an aborted load.)
+        const std::vector<Layer>& LL = lane_layers();
         for (int i = 0; i < df.n; ++i) {
             const int il = df.tgt[(size_t) i];
-            if (il < 0 || il >= g.n_layer || !L[(size_t) il].ix || L[(size_t) il].ring != 0 || df.slot(il) != i) {
-                err = "--dfly2: the drafter reads layer " + std::to_string(il) + ", which is no indexed layer of this model";
+            const bool inr0 = il >= 0 && il < (int) LL.size();
+            if (!inr0 || !LL[(size_t) il].ix || LL[(size_t) il].ring != 0 || df.slot(il) != i) {
+                // (A240: name the sub-condition, not just the layer - the five terms are invisible in the old line)
+                char db[320];
+                const bool inr = inr0;
+                std::snprintf(db, sizeof db, " [il %d of %d | in range %d | swa %d | ix %d | ring %d | slot %d want %d | "
+                              "indexer[il] %d | ix_top_k %d]", il, g.n_layer, (int) inr, inr ? (int) LL[(size_t) il].swa : -1,
+                              inr ? (int) LL[(size_t) il].ix : -1, inr ? LL[(size_t) il].ring : -1, df.slot(il), i,
+                              inr ? (int) g.indexer[(size_t) il] : -1, g.ix_top_k);
+                err = "--dfly2: the drafter reads layer " + std::to_string(il) + ", which is no indexed layer of this model" + db;
                 return false;
             }
-            if (why.empty() && L[(size_t) il].gpu != head_gpu)
-                why = "layer " + std::to_string(il) + " on GPU " + std::to_string(G[(size_t) L[(size_t) il].gpu].dev) +
+            if (why.empty() && LL[(size_t) il].gpu != head_gpu)
+                why = "layer " + std::to_string(il) + " on GPU " + std::to_string(G[(size_t) LL[(size_t) il].gpu].dev) +
                       ", the head on GPU " + std::to_string(hg.dev);
         }
         if (!why.empty()) {
@@ -8560,7 +8585,9 @@ struct Model::Impl {
         const bool dmp = dfly_dump != nullptr && df.rounds == (std::getenv("HY4_DFLY_DUMP_ROUND") ? std::atoll(std::getenv("HY4_DFLY_DUMP_ROUND")) : 0);
         ++df.rounds;
         // Build each drafter layer's key lists directly on the GPU (no D2H/sync/H2D round-trip unless dumping)
-        if (!dmp) {
+        const char* hkenv = std::getenv("HY4_DFLY_HOSTKEYS");     // (A240: 1 = build the lists on the host)
+        const bool host_keys = hkenv != nullptr && std::atoi(hkenv) != 0;
+        if (!dmp && !host_keys) {
             k::dfly_expand_keys(df.snap, df.snap_nk, df.n, W, (int) row, maxk, (int) pos, T, df.keys, df.ldk, df.nk, s);
         } else {
             df_pk.resize((size_t) df.n * maxk);

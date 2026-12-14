@@ -77,10 +77,16 @@ struct StoreConfig {
     size_t max_entries = 64;           // MAYA_GLM_PROMPT_CACHE_MAX
     size_t min_tokens = 512;           // MAYA_GLM_PROMPT_CACHE_MIN
     uint64_t min_free_bytes = 0;       // put() stores nothing below this free space (config_env: kMinFreeBytes)
+    // A236: restore only WHOLE entries (r == the entry's tokens).  A model with recurrent layers (glm5-next's 34 KDA
+    // layers) keeps its state in one snapshot at the entry's last position: the state of an earlier prefix is not in
+    // the file and cannot be recomputed (a KDA state is an accumulation over the tokens), so a shorter restore would
+    // put a wrong state under the prompt.  Set for arch != GlmDsa; glm-dsa's caches are all per position, where every
+    // prefix of an entry is a valid state.
+    bool exact_entries = false;
     std::string identity;              // the model identity an entry must carry
 };
 /// The env switches, with the caller's identity.
-StoreConfig config_env(const std::string& identity);
+StoreConfig config_env(const std::string& identity, bool exact_entries = false);
 
 struct Entry {
     std::string stem;                  // <dir>/pc-<hex> without the extension

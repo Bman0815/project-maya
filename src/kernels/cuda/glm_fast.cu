@@ -59,6 +59,27 @@ __device__ __forceinline__ float __ldcg(const float* p) {
 #define GLMF_SM60 0
 #endif
 
+// ------------------------------------------------ A430: gfx906 dispatch-stall band (12.12.)
+// A launch of 509..512 blocks x 256 threads (or 253..256 x 512) that does more than ~0.5 us of work
+// pays about 40 us before the next kernel runs; 508 or 513 blocks pay nothing. Measured on THIS box
+// (SYNTH, cards empty, N=300 launches back to back in one stream, median of 5 rounds, events):
+//   block 256: grid 508 = 8.69 us, 509 = 44.58, 510 = 44.59, 511 = 44.59, 512 = 44.60, 513 = 4.09, 520 = 4.12
+//   block 512: grid 252 = 4.35, 253..256 = 44.57..44.60, 257 = 4.33
+// Host enqueue in every cell: 1.65 us, so the host is not the limit. Foreign record with the same form
+// and the same numbers: freapsy/strata-mi50 docs/AMD_MI50.md:72-84 (their router, 46 -> 11 us).
+// The nudged launches get ONE spare block whose threads all exit before any store (each patched kernel
+// guards its row), so every value stays bit-identical.  Switches: MAYA_GLM_A430_BAND=1 (all sites) or
+// the per-site MAYA_GLM_A430_DOWN / _MV / _HW.
+static inline bool a430_band_flag(const char* name) {
+    const char* v = std::getenv(name);
+    if (v != nullptr && v[0] == '1') return true;
+    const char* all = std::getenv("MAYA_GLM_A430_BAND");
+    return all != nullptr && all[0] == '1';
+}
+static inline int a430_nudge_blocks(int g, bool on) {
+    return (on && g >= 509 && g <= 512) ? g + 1 : g;
+}
+
 namespace maya::kernels::glmf {
 namespace {
 
@@ -773,14 +794,40 @@ template<> struct TabWords<22> { static constexpr int n = 2048; };
 template<> struct TabWords<21> { static constexpr int n = 512; };
 template<> struct TabWords<29> { static constexpr int n = 2048; };
 template<int T>
+__device__ __forceinline__ const uint32_t* tab_src() {
+    return T == 19 || T == 29 ? (const uint32_t*) iq1s_grid_gpu
+           : T == 16 ? (const uint32_t*) iq2xxs_grid
+           : T == 18 ? (const uint32_t*) iq3xxs_grid
+           : T == 17 ? (const uint32_t*) iq2xs_grid
+           : T == 22 ? (const uint32_t*) iq2s_grid
+           : T == 21 ? (const uint32_t*) iq3s_grid : nullptr;
+}
+template<int T>
 __device__ __forceinline__ void load_tab(uint32_t* s_tab) {
-    const uint32_t* src = T == 19 || T == 29 ? (const uint32_t*) iq1s_grid_gpu
-                          : T == 16 ? (const uint32_t*) iq2xxs_grid
-                          : T == 18 ? (const uint32_t*) iq3xxs_grid
-                          : T == 17 ? (const uint32_t*) iq2xs_grid
-                          : T == 22 ? (const uint32_t*) iq2s_grid
-                          : T == 21 ? (const uint32_t*) iq3s_grid : nullptr;
+    const uint32_t* src = tab_src<T>();
     for (int i = threadIdx.x; i < TabWords<T>::n; i += blockDim.x) s_tab[i] = src[i];
+}
+// A288 (from A270, arm A): the same copy with four loads in flight per pass.  The one-at-a-time form
+// above compiles to global_load_dword / s_waitcnt vmcnt(0) / ds_write_b32 per word (gfx906 .s:
+// 2048 words / 256 threads = 8 dependent round trips per block), and every block of every token pays
+// all of them.  Same values, same LDS image; only the number of outstanding loads changes (bit-exact
+// by construction - the destination index is unchanged for every word).
+template<int T>
+__device__ __forceinline__ void load_tab_v(uint32_t* s_tab) {
+    constexpr int n = TabWords<T>::n;
+    const uint32_t* src = tab_src<T>();
+    const int bd = (int) blockDim.x;
+    for (int i = threadIdx.x; i < n; i += 4 * bd) {
+        const bool f1 = i + bd < n, f2 = i + 2 * bd < n, f3 = i + 3 * bd < n;
+        const uint32_t v0 = src[i];
+        const uint32_t v1 = f1 ? src[i + bd] : 0u;
+        const uint32_t v2 = f2 ? src[i + 2 * bd] : 0u;
+        const uint32_t v3 = f3 ? src[i + 3 * bd] : 0u;
+        s_tab[i] = v0;
+        if (f1) s_tab[i + bd] = v1;
+        if (f2) s_tab[i + 2 * bd] = v2;
+        if (f3) s_tab[i + 3 * bd] = v3;
+    }
 }
 // ---- the activation half of a dot, loaded ONCE and reused across rows: every i-quant call k reads exactly one
 // q8_1 block (index kbx * qk/32 + k % ipb) and all 8 of its ints
@@ -960,6 +1007,77 @@ template<> __device__ __forceinline__ float dw<22>(const uint8_t* row, int kbx, 
     const int sumi = (sumi0 * ls0 + sumi1 * ls1 + (sumi0 + sumi1) / 2) / 4;
     return __half2float(bq2->d) * x.d * sumi;
 }
+#if defined(MAYA_USE_HIP)
+// A715 (14.12.): dw<22> aus vorgeladenen Feldern (q4 = qs-Wort, s4 = Vorzeichen-Wort, qh/scales = Bytes,
+// wd = __half2float(d)). Die Rechnung ist Zeile fuer Zeile dw<22>s; nur die Ladungen liegen beim Aufrufer,
+// damit die der naechsten k-Iteration waehrend dieser Dot unterwegs sein koennen.
+__device__ __forceinline__ float dw22_fields(int qs_packed, int signs_packed_32, int qh, int sc, float wd,
+                                             const XV& x, const uint32_t* tab) {
+    const uint8_t* qs = (const uint8_t*) &qs_packed;
+    const uint8_t* signs_packed_8 = (const uint8_t*) &signs_packed_32;
+    const int ls0 = sc & 0x0F;
+    const int ls1 = sc >> 4;
+    int sumi0 = 0, sumi1 = 0;
+#pragma unroll
+    for (int l0 = 0; l0 < 8; l0 += 2) {
+        const uint2 grid_pos = ((const uint2*) tab)[qs[l0 / 2] | ((qh << (8 - l0)) & 0x300)];
+        const uint4 sgn = hip_fast_signs(signs_packed_8[l0 / 2], false);
+        const int grid_l = (int) ((grid_pos.x ^ sgn.x) + sgn.y);
+        const int grid_h = (int) ((grid_pos.y ^ sgn.z) + sgn.w);
+        if (l0 < 4) {
+            sumi0 = __dp4a(grid_l, x.u[l0 + 0], sumi0);
+            sumi0 = __dp4a(grid_h, x.u[l0 + 1], sumi0);
+        } else {
+            sumi1 = __dp4a(grid_l, x.u[l0 + 0], sumi1);
+            sumi1 = __dp4a(grid_h, x.u[l0 + 1], sumi1);
+        }
+    }
+    const int sumi = (sumi0 * ls0 + sumi1 * ls1 + (sumi0 + sumi1) / 2) / 4;
+    return wd * x.d * sumi;
+}
+// rows_dot<22,NR> mit q4/s4 der naechsten k-Iteration in flight (Voraussetzung n_in == 4096, nb == 16, 4 Laeufe).
+__device__ int g_gu22_pf_d = 0;
+template<int NR>
+__device__ __forceinline__ void rows_dot_iq2s_pf(const uint8_t* const* rows, const block_q8_1* x, int lane,
+                                                 const uint32_t* tab, float* s) {
+    const int ki = lane & 7;                       // == (lane + 32 j) % 8 fuer alle vier Laeufe
+    float acc[NR];
+#pragma unroll
+    for (int r = 0; r < NR; ++r) acc[r] = 0.0f;
+    int kbx_n = lane >> 3;                         // kbx des ersten Laufs
+    int q4n[NR], s4n[NR];
+#pragma unroll
+    for (int r = 0; r < NR; ++r) {
+        const uint8_t* p = rows[r] + (size_t) kbx_n * sizeof(block_iq2_s);
+        q4n[r] = get_int_b2(p + 2, ki);
+        s4n[r] = get_int_b2(p + 2, 8 + ki);
+    }
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int kbx = kbx_n;
+        int q4c[NR], s4c[NR];
+#pragma unroll
+        for (int r = 0; r < NR; ++r) { q4c[r] = q4n[r]; s4c[r] = s4n[r]; }
+        const XV xv = load_xv(x + kbx * (256 / 32) + ki);
+        if (j + 1 < 4) {                           // die naechste Iteration anwerfen, bevor gerechnet wird
+            kbx_n = (lane >> 3) + 4 * (j + 1);
+#pragma unroll
+            for (int r = 0; r < NR; ++r) {
+                const uint8_t* p = rows[r] + (size_t) kbx_n * sizeof(block_iq2_s);
+                q4n[r] = get_int_b2(p + 2, ki);
+                s4n[r] = get_int_b2(p + 2, 8 + ki);
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < NR; ++r) {
+            const block_iq2_s* bq2 = (const block_iq2_s*) rows[r] + kbx;
+            acc[r] += dw22_fields(q4c[r], s4c[r], bq2->qh[ki], bq2->scales[ki], __half2float(bq2->d), xv, tab);
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < NR; ++r) s[r] = warp_sum(acc[r]);
+}
+#endif
 template<> __device__ __forceinline__ float dw<21>(const uint8_t* row, int kbx, int iqs, const XV& x, const uint32_t* tab) {
     const block_iq3_s* bq3 = (const block_iq3_s*) row + kbx;
     const int2 qs_packed = make_int2(get_int_b2(bq3->qs, iqs + 0), get_int_b2(bq3->qs, iqs + 1));
@@ -1320,7 +1438,74 @@ template<> __device__ __forceinline__ float dwk<11>(const uint8_t* row, int kbx,
     return __half2float(b->d) * sumf;
 }
 // (SG: sm_60's sign table st - sm60_sign_on<T> types only)
-template<int T, int NR, bool SG = false>
+// ---- A008 (MAYA_GLM_MOE_DOWN_PF2=1): IQ3_S row fields as one load group, dotted afterwards.
+// The reference's dw<21> reads the five fields of a (row, k item) inside the expression and waits on them right
+// away: 8 s_waitcnt vmcnt(0) per loop body of four rows (A008 diagnosis, production .s of <21,4,...,MULTI>).
+// Here the fields of PF rows are issued together and covered by ONE wait, then the PF dp4a chains run.  Same
+// bytes, same ints, same expression, same k order, same butterfly -> bit-exact (0 of 4096, host model 0/92).
+// A085, interleaved on the empty box: 110.24 -> 94.40 us = -14.4 %, 83 VGPR (3 waves/SIMD, as the reference).
+#if defined(MAYA_USE_HIP)
+struct Iq3sF {
+    uint2 qs;       // block_iq3_s.qs + 4*iqs     (8 B)
+    uint32_t sign;  // block_iq3_s.signs + 2*iqs (4 B)
+    uint32_t qh;    // block_iq3_s.qh[iqs/2]     (1 B)
+    uint32_t sc;    // block_iq3_s.scales[iqs/4] (1 B)
+    uint32_t dh;    // block_iq3_s.d            (2 B)
+};
+__device__ __forceinline__ Iq3sF iq3s_load(const uint8_t* row, int kbx, int iqs) {
+    const block_iq3_s* b = (const block_iq3_s*) row + kbx;
+    Iq3sF f;
+    f.qs = *(const uint2*) (b->qs + 4 * iqs);
+    f.sign = *(const uint32_t*) (b->signs + 2 * iqs);
+    f.qh = b->qh[iqs / 2];
+    f.sc = b->scales[iqs / 4];
+    f.dh = b->d;
+    return f;
+}
+__device__ __forceinline__ float iq3s_dot(const Iq3sF& f, int iqs, const XV& x, const uint32_t* tab) {
+    const uint8_t* qs = (const uint8_t*) &f.qs;
+    const int qh = (int) f.qh;
+    const uint8_t* sg = (const uint8_t*) &f.sign;
+    int sumi = 0;
+#pragma unroll
+    for (int l0 = 0; l0 < 8; l0 += 2) {
+        const int2 grid_pos = make_int2(tab[qs[l0 + 0] | ((qh << (8 - l0)) & 0x100)],
+                                        tab[qs[l0 + 1] | ((qh << (7 - l0)) & 0x100)]);
+        const uint4 s = hip_fast_signs(sg[l0 / 2], false);
+        const int grid_l = (int) ((grid_pos.x ^ s.x) + s.y);
+        const int grid_h = (int) ((grid_pos.y ^ s.z) + s.w);
+        sumi = __dp4a(grid_l, x.u[l0 + 0], sumi);
+        sumi = __dp4a(grid_h, x.u[l0 + 1], sumi);
+    }
+    sumi *= 1 + 2 * ((f.sc >> ((iqs << 1) & 0x04)) & 0x0F);
+    return __half2float(__ushort_as_half((uint16_t) f.dh)) * x.d * sumi;   // block_iq3_s.d is FP16, not bf16
+}
+#endif  // MAYA_USE_HIP
+// A687 (= A464 restored + committed): A318's spill-free row chain on the down types the pack stores
+// (18 = IQ3_XXS, 21 = IQ3_S) with a 51-VGPR budget. MAYA_GLM_DOWN_SER=0 switches it back (A/B arm);
+// 1 = SER alone, 5 = SER + __launch_bounds__(256,5) (default, A464: SYNTH -12 % on 18, -26 % on 21).
+inline int moe_down_ser_arm() {
+    static const int v = [] { const char* e = std::getenv("MAYA_GLM_DOWN_SER"); return e ? std::atoi(e) : 5; }();
+    return v;
+}
+inline void note_moe_down_ser(int arm) {
+    static std::atomic<bool> said{false};
+    if (!said.exchange(true))
+        std::fprintf(stderr, "glm_fast moe_down: A687 SER arm %d (types 18/21, MINB=%d)\n", arm, arm == 5 ? 5 : 1);
+}
+inline bool moe_down_pf2_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("MAYA_GLM_MOE_DOWN_PF2");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    return on;
+}
+inline void note_moe_down_pf2() {
+    static std::atomic<bool> said{false};
+    if (!said.exchange(true))
+        std::fprintf(stderr, "glm_fast moe_down: PF=2 load group (MAYA_GLM_MOE_DOWN_PF2=1)\n");
+}
+template<int T, int NR, bool SG = false, int PF = 0, bool SER = false>
 __device__ __forceinline__ void rows_dot(const uint8_t* const* rows, const block_q8_1* x, int n_in, int lane,
                                          const uint32_t* tab, float* s, const uint32_t* st = nullptr) {
     using Fm = F<T>;
@@ -1344,6 +1529,22 @@ __device__ __forceinline__ void rows_dot(const uint8_t* const* rows, const block
             for (int r = 0; r < NR; ++r) acc[r] += Fm::dot(rows[r], x + kbx * (Fm::qk / 32), kbx, iqs);
         }
     } else {
+        if constexpr (PF > 0 && T == 21) {
+            // A008: PF rows' fields in flight, one wait covers them, then the PF dp4a chains
+#pragma unroll 1
+            for (int k = lane; k < nb * Fm::ipb; k += 32) {
+                const int kbx = k / Fm::ipb, ki = k % Fm::ipb, iqs = Fm::step * ki;
+                const XV xv = load_xv(x + kbx * (Fm::qk / 32) + ki);
+#pragma unroll
+                for (int g = 0; g < NR; g += PF) {
+                    Iq3sF f[PF];
+#pragma unroll
+                    for (int j = 0; j < PF; ++j) f[j] = iq3s_load(rows[g + j], kbx, iqs);
+#pragma unroll
+                    for (int j = 0; j < PF; ++j) acc[g + j] += iq3s_dot(f[j], iqs, xv, tab);
+                }
+            }
+        } else {
         for (int k = lane; k < nb * Fm::ipb; k += 32) {
             const int kbx = k / Fm::ipb, ki = k % Fm::ipb, iqs = Fm::step * ki;
             const XV xv = load_xv(x + kbx * (Fm::qk / 32) + ki);
@@ -1355,8 +1556,15 @@ __device__ __forceinline__ void rows_dot(const uint8_t* const* rows, const block
             }
 #endif
             (void) st;
+            if constexpr (T == 18 || SER) {
+                // A675/A687: rows one after another - only one weight block's fields live at a time
+#pragma unroll 1
+                for (int r = 0; r < NR; ++r) acc[r] += dw<T>(rows[r], kbx, iqs, xv, tab);
+            } else {
 #pragma unroll
-            for (int r = 0; r < NR; ++r) acc[r] += dw<T>(rows[r], kbx, iqs, xv, tab);
+                for (int r = 0; r < NR; ++r) acc[r] += dw<T>(rows[r], kbx, iqs, xv, tab);
+            }
+        }
         }
     }
 #pragma unroll
@@ -1509,6 +1717,248 @@ __global__ void __launch_bounds__(256) mv_kernel_cols(const MAYA_GRID_CONSTANT M
 
 // ... the same for jobs of ONE quantized type: compiled for that type alone (the switch over every type costs the
 // generic kernel registers and occupancy - a Q6_K 8192 x 4096 GEMV on a V100: 53.4 -> 47.8 us, the same arithmetic)
+// ---------------------------------------------------------------- d208 variant C: activation staged in LDS
+// MAYA_GLD_MV_LDS_ACT=1 routes the one-column Q6_K GEMV here.  All 8 warps of a block read the SAME q8_1
+// activation (one row per warp, same job), so warp w stages the q8_1 group of weight block kb0+w into 32
+// lane-major 16-B records (u0, u1, d8_0, d8_1) in LDS, and every lane reads its record with ONE
+// ds_read_b128 per 256-value block instead of four global loads.  Weights stay direct and unrepacked (A76).
+// d207 measured the same text bit-exact on 7 shapes + an odd n_out + a 2-job batch: inner loop 52 -> 44
+// instructions, memory instructions per row-block 9 -> 6, kernel -37 % median (VGPR 23 -> 30, 32 waves).
+// Bit-exactness: same ints, same two f16->f32 values, and dot_q6_K's contracted float form
+// (t0 = d8_0*p0, sumf = fma(d8_1,p1,t0), s = fma(d,sumf,s)) with the block order and warp_sum unchanged.
+namespace varc {
+constexpr int kChunkBlocks = 16;                        // blocks staged per chunk: 512 B of LDS each, 8 KiB
+constexpr int kBlocksPerWarp = kChunkBlocks / 8;
+
+// what one lane needs from one 256-value q8_1 group (16 B, 16-B aligned) - exactly DecW<14>::load_x
+struct alignas(16) Rec {
+    int u0, u1;
+    float d0, d1;
+};
+
+__global__ void __launch_bounds__(256) mv_c14(const MAYA_GRID_CONSTANT MvBatch b) {
+    // the reference returns per thread here; this kernel has block-wide barriers, so the skip flag is made
+    // uniform first (one barrier per block) - otherwise a torn flag could deadlock the block
+    __shared__ int sk_all;
+    const int tid0 = threadIdx.x;
+    if (tid0 == 0) sk_all = (b.skip != nullptr && *b.skip) ? 1 : 0;
+    __syncthreads();
+    if (sk_all) return;
+    const int bid = blockIdx.x;
+    int ji = 0;
+    while (ji < b.n - 1 && bid >= b.blk_end[ji]) ++ji;
+    const MvJob& J = b.j[ji];
+    const int blk0 = ji ? b.blk_end[ji - 1] : 0;
+    const int tid = tid0, lane = tid & 31, w = tid >> 5;
+    const int row = (bid - blk0) * MV_ROWS + w;
+
+    // no early return: the dead warps must reach the two barriers, so they stage and skip the dot
+    const bool live = row < J.n_out;
+    const int nb = J.n_in >> 8;                          // 256-value weight blocks (== Q6_K blocks)
+    const block_q8_1* x = (const block_q8_1*) J.xq;
+    const int rowc = live ? row : 0;                     // a dead warp never dereferences its row
+    const block_q6_K* wrow = (const block_q6_K*) ((const uint8_t*) J.w + (size_t) rowc * (size_t) nb * sizeof(block_q6_K));
+
+    __shared__ Rec rec[kChunkBlocks][32];
+
+    const int o = 4 * (lane >> 4) + ((lane & 15) >> 3);   // iqs == lane (F<14>: step 1, ipb 32)
+    const int qq = lane & 7;
+
+    float s = 0.0f;
+    for (int kb0 = 0; kb0 < nb; kb0 += kChunkBlocks) {
+        if (kb0) __syncthreads();                        // the previous chunk has been consumed
+        {                                                // atom 1: stage, 4 global loads per block, once per WG
+            // this warp's blocks: kb0 + w, kb0 + w + 8, ...; the lane is the block's iqs record
+#pragma unroll
+            for (int t = 0; t < kBlocksPerWarp; ++t) {
+                const int bst = kb0 + w + 8 * t;
+                if (bst < nb) {
+                    const block_q8_1* xb = x + bst * 8;
+                    Rec r;
+                    r.u0 = ((const int*) xb[o].qs)[qq];
+                    r.u1 = ((const int*) xb[o + 2].qs)[qq];
+                    r.d0 = __low2float(xb[o].ds);
+                    r.d1 = __low2float(xb[o + 2].ds);
+                    rec[w + 8 * t][lane] = r;            // ds_write_b128
+                }
+            }
+        }
+        __syncthreads();                                 // atom 2: the records are visible to all 8 rows
+        if (live) {
+            const int kend = nb - kb0 < kChunkBlocks ? nb - kb0 : kChunkBlocks;
+#pragma unroll 2                                              // A714: 2 Bloecke Gewicht in flight (MLP)
+            for (int j = 0; j < kend; ++j) {             // atom 3..5: weight decode + one ds_read_b128 + dot
+                const Rec r = rec[j][lane];              // ds_read_b128, bank-conflict-free (layout S)
+                const block_q6_K* wp = wrow + (kb0 + j);
+                const int vl = get_int_b2(wp->ql, lane);
+                const int vh = get_int_b2(wp->qh, 8 * (lane >> 4) + (lane & 7)) >> (2 * ((lane & 15) >> 3));
+                const int8_t* sc = wp->scales + 8 * (lane >> 4) + ((lane & 15) >> 2);
+                const int vil0 = vl & 0x0f0f0f0f;
+                const int vil1 = (vl >> 4) & 0x0f0f0f0f;
+                const int vih0 = (vh << 4) & 0x30303030;
+                const int vih1 = ((vh >> 4) << 4) & 0x30303030;
+                const int p0 = __dp4a(__vsubss4(vil0 | vih0, 0x20202020), r.u0, 0) * sc[0];
+                const int p1 = __dp4a(__vsubss4(vil1 | vih1, 0x20202020), r.u1, 0) * sc[4];
+                const float sumf = __fmaf_rn(r.d1, (float) p1, r.d0 * (float) p0);
+                s = __fmaf_rn(__half2float(wp->d), sumf, s);
+            }
+        }
+    }
+    if (live) {
+        const float t = warp_sum(s);
+        if (lane == 0) J.y[row] = mv_out(J.alpha, t, J.bias ? J.bias[row] : 0.0f);
+    }
+}
+
+// ---------------------------------------------------------------- A171 (A151-h): one launch for the router_shexp batch
+// A151 SYNTH (gfx906, real shapes and patch text): the F32 router (288 x 4096, 4,72 MB) fills neither the CUs nor the
+// bandwidth - 23,2 us at 203 GB/s, unchanged by 36/72/144 blocks, restrict, prefetch depth 1/2 and LDS activation -
+// and its launch waits for the whole 512-block Q6_K shared-expert launch (24,3 us at 566 GB/s).  In ONE launch the
+// router's 36 blocks fill the gaps the Q6_K blocks leave: 548 blocks, 42,1 us against 47,4 us in two launches, and
+// one launch gap (~2,6 us) goes with it.  Per row the arithmetic is unchanged: F32 rows take row_dot_f32, Q6_K rows
+// variant C's decode, both in the shipped expression and order -> bit-identical.
+__device__ __forceinline__ void a171_mix_block(float& s, const block_q6_K* wp, const varc::Rec& r, int lane) {
+    const int vl = get_int_b2(wp->ql, lane);
+    const int vh = get_int_b2(wp->qh, 8 * (lane >> 4) + (lane & 7)) >> (2 * ((lane & 15) >> 3));
+    const int8_t* sc = wp->scales + 8 * (lane >> 4) + ((lane & 15) >> 2);
+    const int vil0 = vl & 0x0f0f0f0f;
+    const int vil1 = (vl >> 4) & 0x0f0f0f0f;
+    const int vih0 = (vh << 4) & 0x30303030;
+    const int vih1 = ((vh >> 4) << 4) & 0x30303030;
+    const int p0 = __dp4a(__vsubss4(vil0 | vih0, 0x20202020), r.u0, 0) * sc[0];
+    const int p1 = __dp4a(__vsubss4(vil1 | vih1, 0x20202020), r.u1, 0) * sc[4];
+    const float sumf = __fmaf_rn(r.d1, (float) p1, r.d0 * (float) p0);
+    s = __fmaf_rn(__half2float(wp->d), sumf, s);
+}
+
+__global__ void __launch_bounds__(256) mv_shexp_mix(const MAYA_GRID_CONSTANT MvBatch b) {
+    const int tid0 = threadIdx.x;
+    if (b.skip != nullptr) {
+        __shared__ int sk_all;
+        if (tid0 == 0) sk_all = *b.skip ? 1 : 0;
+        __syncthreads();
+        if (sk_all) return;
+    }
+    const int bid = blockIdx.x;
+    int ji = 0;
+    while (ji < b.n - 1 && bid >= b.blk_end[ji]) ++ji;
+    const MvJob& J = b.j[ji];
+    const int blk0 = ji ? b.blk_end[ji - 1] : 0;
+    const int tid = tid0, lane = tid & 31, w = tid >> 5;
+    const int row = (bid - blk0) * MV_ROWS + w;
+    if (J.type == kTypeF32 || J.type == kTypeBF16) {     // the router: one row a warp, no barrier behind it
+        if (row >= J.n_out) return;
+        const float s = J.type == kTypeF32
+                            ? row_dot_f32((const float*) J.w + (size_t) row * J.n_in, J.xf, J.n_in, lane)
+                            : row_dot_bf16((const uint16_t*) J.w + (size_t) row * J.n_in, J.xf, J.n_in, lane);
+        if (lane == 0) J.y[row] = mv_out(J.alpha, s, J.bias ? J.bias[row] : 0.0f);
+        return;
+    }
+    // A688 VarD_Nb16: no entry barrier when skip==nullptr + single-chunk nb==16 fastpath with #pragma unroll 4
+    const bool live = row < J.n_out;
+    const int nb = J.n_in >> 8;
+    const block_q8_1* x = (const block_q8_1*) J.xq;
+    const int rowc = live ? row : 0;
+    const block_q6_K* wrow = (const block_q6_K*) ((const uint8_t*) J.w + (size_t) rowc * (size_t) nb * sizeof(block_q6_K));
+    __shared__ varc::Rec rec[varc::kChunkBlocks][32];
+    const int o = 4 * (lane >> 4) + ((lane & 15) >> 3);
+    const int qq = lane & 7;
+    float s = 0.0f;
+    if (nb == varc::kChunkBlocks) {
+#pragma unroll
+        for (int tt = 0; tt < varc::kBlocksPerWarp; ++tt) {
+            const int bst = w + 8 * tt;
+            const block_q8_1* xb = x + bst * 8;
+            varc::Rec r;
+            r.u0 = ((const int*) xb[o].qs)[qq];
+            r.u1 = ((const int*) xb[o + 2].qs)[qq];
+            r.d0 = __low2float(xb[o].ds);
+            r.d1 = __low2float(xb[o + 2].ds);
+            rec[bst][lane] = r;
+        }
+        __syncthreads();
+        if (live) {
+#pragma unroll 4
+            for (int j = 0; j < varc::kChunkBlocks; ++j) {
+                const varc::Rec r = rec[j][lane];
+                a171_mix_block(s, wrow + j, r, lane);
+            }
+        }
+    } else {
+        for (int kb0 = 0; kb0 < nb; kb0 += varc::kChunkBlocks) {
+            if (kb0) __syncthreads();
+            {
+#pragma unroll
+                for (int tt = 0; tt < varc::kBlocksPerWarp; ++tt) {
+                    const int bst = kb0 + w + 8 * tt;
+                    if (bst < nb) {
+                        const block_q8_1* xb = x + bst * 8;
+                        varc::Rec r;
+                        r.u0 = ((const int*) xb[o].qs)[qq];
+                        r.u1 = ((const int*) xb[o + 2].qs)[qq];
+                        r.d0 = __low2float(xb[o].ds);
+                        r.d1 = __low2float(xb[o + 2].ds);
+                        rec[w + 8 * tt][lane] = r;
+                    }
+                }
+            }
+            __syncthreads();
+            if (live) {
+                const int kend = nb - kb0 < varc::kChunkBlocks ? nb - kb0 : varc::kChunkBlocks;
+                for (int j = 0; j < kend; ++j) {
+                    const varc::Rec r = rec[j][lane];
+                    a171_mix_block(s, wrow + (kb0 + j), r, lane);
+                }
+            }
+        }
+    }
+    if (live) {
+        const float t = warp_sum(s);
+        if (lane == 0) J.y[row] = mv_out(J.alpha, t, J.bias ? J.bias[row] : 0.0f);
+    }
+}
+
+// A171 (A151): the router_shexp batch - one small F32 router GEMV plus the Q6_K shared-expert GEMVs - in ONE launch
+inline void note_a171_mix(int nf, int nq, int rows) {
+    static std::atomic<bool> said{false};
+    if (!said.exchange(true))
+        std::fprintf(stderr, "A171 mix: %d F32 + %d Q6_K jobs (%d rows) in one launch of mv_shexp_mix\\n", nf, nq, rows);
+}
+
+inline bool a171_mix_ok(const MvJob* jobs, int n, bool typed) {
+    if (!typed || n < 2) return false;
+    int nf32 = 0, nq6 = 0, rows_q6 = 0;
+    for (int i = 0; i < n; ++i) {
+        if (jobs[i].ncol != 1) return false;
+        if (jobs[i].type == kTypeF32 || jobs[i].type == kTypeBF16) {
+            if (jobs[i].xf == nullptr || jobs[i].n_out > 512 || (jobs[i].n_in & 7) != 0) return false;
+            ++nf32;
+        } else if (jobs[i].type == 14) {
+            if (jobs[i].xq == nullptr || (jobs[i].n_in & 255) != 0) return false;
+            ++nq6;
+            rows_q6 += jobs[i].n_out;
+        } else {
+            return false;
+        }
+    }
+    return nf32 > 0 && nq6 > 0 && rows_q6 >= 1024;
+}
+}  // namespace varc
+
+// MAYA_GLD_MV_LDS_ACT: 0/unset = mv_kernel_t<14> (the shipped kernel, unchanged), 1 = variant C above
+inline bool gld_mv_lds_act() {
+    static const bool on = [] {
+        const char* v = std::getenv("MAYA_GLD_MV_LDS_ACT");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    return on;
+}
+inline void note_gld_varc() {
+    static std::atomic<bool> said{false};
+    if (!said.exchange(true))
+        std::fprintf(stderr, "glm mv: Q6_K one-column on variant C (LDS activation, MAYA_GLD_MV_LDS_ACT=1)\n");
+}
+
 template<int T>
 __global__ void __launch_bounds__(256) mv_kernel_t(const MAYA_GRID_CONSTANT MvBatch b) {
     if (b.skip != nullptr && *b.skip) return;
@@ -1542,6 +1992,54 @@ __global__ void __launch_bounds__(256) mv_kernel_t_cols(const MAYA_GRID_CONSTANT
 #pragma unroll
         for (int c = 0; c < kMaxMvCols; ++c)
             if (c < J.ncol) J.y[c * J.y_cstride + row] = mv_out(J.alpha, s[c], J.bias ? J.bias[row] : 0.0f);
+}
+
+// ---------------------------------------------------------------- A084 (MAYA_GLM_DENSE_GU_A4=1): 4 rows a block
+// A085 measured this arm on the empty box (card 0, DPM high, two interleaved rounds): the dense_gu shape
+// (n_out 4096, grid 512 -> 1024) 52.64 -> 36.32 us = -30.1 %, the saturated kda shape (n_out 24576, grid 3072)
+// exactly +-0.00 %.  So it is a GRID FILL gain, not an instruction gain: the dispatch gates it on the shape and
+// never runs it globally.  One row a warp, 32 lanes a row, row_dot<14>'s calls in row_dot<14>'s order -> bit-exact
+// (0 of 4096 and 0 of 24576 values differing, 28 VGPR, 0 spill, 9 waves/SIMD).
+// The live call is a BATCH (dense ffn launches gate+up as two jobs, glm_fast_path.cu:7611), so the block decoding
+// and blk_end are the shipped kernel's; the grid is the batch's ceil(n_out/4) sum, rebuilt at the call site.
+__global__ void __launch_bounds__(128) mv_a4_q6(const MAYA_GRID_CONSTANT MvBatch b) {
+    if (b.skip != nullptr && *b.skip) return;
+    const int bid = blockIdx.x;
+    int ji = 0;
+    while (ji < b.n - 1 && bid >= b.blk_end[ji]) ++ji;
+    const MvJob& J = b.j[ji];
+    const int blk0 = ji ? b.blk_end[ji - 1] : 0;
+    const int row = (bid - blk0) * 4 + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (row >= J.n_out) return;
+    const float s = row_dot<14>((const uint8_t*) J.w + (size_t) row * rbytes<14>(J.n_in),
+                                (const block_q8_1*) J.xq, J.n_in, lane);
+    if (lane == 0) J.y[row] = mv_out(J.alpha, s, J.bias ? J.bias[row] : 0.0f);
+}
+inline bool dense_gu_a4_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("MAYA_GLM_DENSE_GU_A4");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    return on;
+}
+inline void note_dense_gu_a4() {
+    static std::atomic<bool> said{false};
+    if (!said.exchange(true))
+        std::fprintf(stderr, "glm mv: A084 A4 - 4 rows a block, form gate n_out <= 4096 (MAYA_GLM_DENSE_GU_A4=1)\n");
+}
+// the form gate, job by job: q6_K, one column, n_out at most 4096.  Above that the grid is saturated and A085
+// measured the arm at exactly 0 (kda_proj, 24576 rows) - a fill gain that is not there must not be paid for.
+// n_in is NOT gated: A094's debug (MAYA_GLM_DBG_MV=1) shows the window's q6_K one-column batches are 3x(4096->8192),
+// 1x(8192->4096) and 2x(4096->12288) - no 4096->4096 call exists at all.  The gain is a grid-fill property, and
+// row_dot<14> is bit-exact for any n_in that is a multiple of 256, so the arm is measured at the shapes that exist.
+inline bool a084_form_ok(const MvBatch& b) {
+    if (b.n < 1) return false;
+    for (int i = 0; i < b.n; ++i) {
+        const MvJob& j = b.j[i];
+        if (j.type != 14 || j.ncol != 1 || j.n_out <= 0 || j.n_out > 4096 || (j.n_in % 256) != 0) return false;
+    }
+    return true;
 }
 
 // ---------------------------------------------------------------- the same GEMVs for NT activations at once (mv_nt)
@@ -1858,6 +2356,32 @@ constexpr int MVC_R = 4;   // rows a warp - 2 for Q8_0 / Q4_K from 8 columns (fo
                            // Q5_K (DecW<13>: Q4_K's registers plus the fifth bit) takes Q4_K's rows
 constexpr int mvc_rows(int type, int nc) { return nc >= 8 && type != 14 ? 2 : MVC_R; }
 
+// A565 (10.12.): rows a warp per FORM.  A drafter block is four columns (MAYA_GLM_DFLASH_T=4 -> B = 4) and there
+// A504 measured, bit-exactly on the empty cards, three different optima: one row wins the two 1024x4096 convolutions
+// (64 instead of 32 blocks a launch), Q6_K's 12288x4096 down projection loses with two rows (186,5 against 154,4 us),
+// everything else takes two (83 against 155 VGPR -> two waves a SIMD instead of one).  MAYA_GLM_MV_ROWS_FORM:
+// unset/0 production, 1 flat two rows (A504's arm), 2 per form.  Read per mv() call on purpose: one process can
+// measure every arm.
+int mv_rows_form_mode() {
+    const char* e = getenv("MAYA_GLM_MV_ROWS_FORM");
+    return e != nullptr ? std::atoi(e) : 0;
+}
+int mvc_rows_sel(int type, int nc, int n_out) {
+    const int base = mvc_rows(type, nc);
+    const int mode = mv_rows_form_mode();
+    if (mode == 0) return base;
+    // A655 (12.12.): Q6_K with exactly two columns - the draft head at T=3 (ncol=2) and the two body
+    // shapes.  Four rows a warp read four row streams of 3360 B each per step and ran at 153-225 GB/s;
+    // two rows: 431 GB/s (n_out 12288), 364 (154880), 339 (4096), bit-exact, -38,1/-64,4/-52,4 %.
+    // Eight or more columns keep mvc_rows()' two; four keep A565's table below.
+    if (type == 14 && nc == 2) return 2;
+    if (nc != 4) return base;
+    if (mode == 1) return 2;                                            // A504: flat two rows at four columns
+    if (type == 14) return n_out <= 1024 ? 2 : 4;                        // Q6_K: four rows keep the wide down projection
+    if (type == 12 || type == 8) return n_out <= 1024 ? 1 : 2;           // Q4_K / Q8_0
+    return base;
+}
+
 template<int T, int NC, int R = mvc_rows(T, NC)>
 __global__ void __launch_bounds__(256) mvc_kernel_t(const MAYA_GRID_CONSTANT MvBatch b) {
     if (b.skip != nullptr && *b.skip) return;
@@ -1917,7 +2441,16 @@ __global__ void __launch_bounds__(256) mvc_kernel_t(const MAYA_GRID_CONSTANT MvB
 // MAYA_GLM_MV_EXACT_COLS=1 turns it on on any NVIDIA card, =0 off (A/B).  Not compiled for AMD.
 bool mvc_exact_cols() {
 #if defined(MAYA_USE_HIP)
-    return false;
+    // A658: the exact 3/5-column kernels are bit-exact against the padded ones (A655 measured the
+    // 3-column Q6_K kernel at 1,741 against 1,956 ms in a standalone HIP build). They stay off by
+    // default; MAYA_GLM_MV_EXACT_COLS=1 turns them on for the A/B.
+    static int cache = 0;
+    if (cache == 0) {
+        const char* v = getenv("MAYA_GLM_MV_EXACT_COLS");
+        // A658: default ON for AMD (the 3-column kernel measured 1,741 against 1,956 ms); =0 is the A/B.
+        cache = (v != nullptr && std::atoi(v) == 0) ? 2 : 1;
+    }
+    return cache == 1;
 #else
     static int cache[64];
     int dev = 0;
@@ -1937,17 +2470,30 @@ bool mvc_exact_cols() {
 
 template<int T>
 void mvc_launch(const MvBatch& b, int blocks, int nc, cudaStream_t s) {
-#if !defined(MAYA_USE_HIP)
     if ((nc == 3 || nc == 5) && mvc_exact_cols()) {
         if (nc == 3) mvc_kernel_t<T, 3, mvc_rows(T, 4)><<<blocks, 256, 0, s>>>(b);
         else mvc_kernel_t<T, 5, mvc_rows(T, 8)><<<blocks, 256, 0, s>>>(b);
         return;
     }
-#endif
     if (nc <= 2) mvc_kernel_t<T, 2><<<blocks, 256, 0, s>>>(b);
     else if (nc <= 4) mvc_kernel_t<T, 4><<<blocks, 256, 0, s>>>(b);
     else if (nc <= 8) mvc_kernel_t<T, 8><<<blocks, 256, 0, s>>>(b);
     else mvc_kernel_t<T, 16><<<blocks, 256, 0, s>>>(b);
+}
+
+// A565: the same instantiations as mvc_launch, with R given by the caller (the form's row count)
+template<int T, int NC>
+void mvc_launch_rows(const MvBatch& b, int blocks, int r, cudaStream_t s) {
+    if (r == 1) mvc_kernel_t<T, NC, 1><<<blocks, 256, 0, s>>>(b);
+    else if (r == 2) mvc_kernel_t<T, NC, 2><<<blocks, 256, 0, s>>>(b);
+    else mvc_kernel_t<T, NC, 4><<<blocks, 256, 0, s>>>(b);
+}
+template<int T>
+void mvc_launch_r(const MvBatch& b, int blocks, int nc, int r, cudaStream_t s) {
+    if (nc <= 2) mvc_launch_rows<T, 2>(b, blocks, r, s);
+    else if (nc <= 4) mvc_launch_rows<T, 4>(b, blocks, r, s);
+    else if (nc <= 8) mvc_launch_rows<T, 8>(b, blocks, r, s);
+    else mvc_launch_rows<T, 16>(b, blocks, r, s);
 }
 
 // whether this device has the int8 mma.sync of the tensor-core GEMVs (NVIDIA sm_80+), asked once per device
@@ -2613,6 +3159,24 @@ __global__ void __launch_bounds__(HC_THREADS) hc2_kernel(const MAYA_GRID_CONSTAN
 // warps (lane = block) instead of one thread walking 32 of them, and the second barrier's total likewise.
 // 32 blocks of 128 embedding values; n_embd == 4096 only.
 // (block b of nb; the kernel's body, one row's or - hc3_rows_kernel - each row's own blocks: grid y is the row)
+// A167: the Sinkhorn's neighbour exchanges take their partner across the VALU / ds-swizzle path instead of
+// through __shfl_xor_sync (on AMD that is a ds_bpermute plus a per-lane store and a waitcnt to wait for it).
+// lane_dpp<quad_perm> for distances 1 and 2, lane_swizzle for 4 and 8 - the same helpers warp_sum_lanes
+// already uses on this card (glm_attn_bench checks them bitwise). Same values, same order: IEEE add and
+// fmax are commutative, so the result bits are unchanged. Other targets keep the shuffles.
+#if defined(MAYA_USE_HIP) && defined(__gfx906__)
+#define HC3_LANE_XCHG 1
+__device__ __forceinline__ float hc3_xor1(float v) { return lane_dpp<0xb1>(v); }      // quad_perm:[1,0,3,2]
+__device__ __forceinline__ float hc3_xor2(float v) { return lane_dpp<0x4e>(v); }      // quad_perm:[2,3,0,1]
+__device__ __forceinline__ float hc3_xor4(float v) { return lane_swizzle<0x101f>(v); }  // ds_swizzle xor 4
+__device__ __forceinline__ float hc3_xor8(float v) { return lane_swizzle<0x201f>(v); }  // ds_swizzle xor 8
+#else
+#define HC3_LANE_XCHG 0
+__device__ __forceinline__ float hc3_xor1(float v) { return __shfl_xor_sync(0xffffffffu, v, 1); }
+__device__ __forceinline__ float hc3_xor2(float v) { return __shfl_xor_sync(0xffffffffu, v, 2); }
+__device__ __forceinline__ float hc3_xor4(float v) { return __shfl_xor_sync(0xffffffffu, v, 4); }
+__device__ __forceinline__ float hc3_xor8(float v) { return __shfl_xor_sync(0xffffffffu, v, 8); }
+#endif
 __device__ __forceinline__ void hc3_block(const HcArgs& a, const unsigned int nb, const int b) {
     const int hc = 4;
     const int n_embd = a.n_embd;
@@ -2677,37 +3241,13 @@ __device__ __forceinline__ void hc3_block(const HcArgs& a, const unsigned int nb
     }
     __syncthreads();
     const float inv = rsqrtf(smix[24] / (float) (hc * n_embd) + a.norm_eps);
-    if (warp == 0) {
-        if (lane < hc) {
-            const float pre_v = dsigmoid(smix[lane] * inv * a.w_scale[0] + a.w_base[lane]) + a.hc_eps;
-            s_pre[lane] = pre_v;
-            if (b == 0) {
-                a.pre[lane] = pre_v;
-                a.post[lane] = 2.0f * dsigmoid(smix[hc + lane] * inv * a.w_scale[1] + a.w_base[hc + lane]);
-            }
+    if (warp == 0 && lane < hc) {   // only s_pre/pre/post: those feed this block's mixed values
+        const float pre_v = dsigmoid(smix[lane] * inv * a.w_scale[0] + a.w_base[lane]) + a.hc_eps;
+        s_pre[lane] = pre_v;
+        if (b == 0) {
+            a.pre[lane] = pre_v;
+            a.post[lane] = 2.0f * dsigmoid(smix[hc + lane] * inv * a.w_scale[1] + a.w_base[hc + lane]);
         }
-        const int l = lane & 15, d = l >> 2, s = l & 3;
-        float c = smix[2 * hc + d + hc * s] * inv * a.w_scale[2] + a.w_base[2 * hc + d + hc * s];
-        float mx = fmaxf(c, __shfl_xor_sync(0xffffffffu, c, 4));
-        mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 8));
-        const float ex = __expf(c - mx);
-        float den = ex + __shfl_xor_sync(0xffffffffu, ex, 4);
-        den += __shfl_xor_sync(0xffffffffu, den, 8);
-        c = ex / den + a.hc_eps;
-        {
-            float sm = c + __shfl_xor_sync(0xffffffffu, c, 1);
-            sm += __shfl_xor_sync(0xffffffffu, sm, 2);
-            c = c / (a.hc_eps + sm);
-        }
-        for (int it = 1; it < a.iters; ++it) {
-            float sm = c + __shfl_xor_sync(0xffffffffu, c, 4);
-            sm += __shfl_xor_sync(0xffffffffu, sm, 8);
-            c = c / (a.hc_eps + sm);
-            sm = c + __shfl_xor_sync(0xffffffffu, c, 1);
-            sm += __shfl_xor_sync(0xffffffffu, sm, 2);
-            c = c / (a.hc_eps + sm);
-        }
-        if (b == 0 && lane < 16) a.comb[d * hc + s] = c;
     }
     __syncthreads();
     float ss2 = 0.0f;
@@ -2729,6 +3269,36 @@ __device__ __forceinline__ void hc3_block(const HcArgs& a, const unsigned int nb
         const float xv = s_mixed[tid] * inv2 * a.norm_w[e];
         a.x[e] = xv;
         q8_1_store_warp(xv, (block_q8_1*) a.xq + e / 32, lane);
+    }
+    // the 16 gate values feed a.comb only, and nobody in this block reads it: it is the input of the NEXT hc
+    // call. So the recursion (entry + a.iters - 1 rounds of 2 IEEE divisions on 16 lanes) leaves the path
+    // between the two grid barriers, where it ran in all 32 blocks, and runs once (b == 0) after the second
+    // barrier on warp 7, which the 128-value norm/q8 tail on warps 0..3 leaves idle. Full-warp shuffles over
+    // lanes 0..15 as before, distances 1/2/4/8, same divisions in the same order: one writer instead of 32
+    // identical ones, and no barrier, atomic or spin is added or moved.
+    if (warp == 7 && b == 0) {
+        const int l = lane & 15, d = l >> 2, s = l & 3;
+        float c = smix[2 * hc + d + hc * s] * inv * a.w_scale[2] + a.w_base[2 * hc + d + hc * s];
+        float mx = fmaxf(c, hc3_xor4(c));
+        mx = fmaxf(mx, hc3_xor8(mx));
+        const float ex = __expf(c - mx);
+        float den = ex + hc3_xor4(ex);
+        den += hc3_xor8(den);
+        c = ex / den + a.hc_eps;
+        {
+            float sm = c + hc3_xor1(c);
+            sm += hc3_xor2(sm);
+            c = c / (a.hc_eps + sm);
+        }
+        for (int it = 1; it < a.iters; ++it) {
+            float sm = c + hc3_xor4(c);
+            sm += hc3_xor8(sm);
+            c = c / (a.hc_eps + sm);
+            sm = c + hc3_xor1(c);
+            sm += hc3_xor2(sm);
+            c = c / (a.hc_eps + sm);
+        }
+        if (lane < 16) a.comb[d * hc + s] = c;
     }
 }
 __global__ void __launch_bounds__(HC_THREADS) hc3_kernel(const MAYA_GRID_CONSTANT HcArgs a) {
@@ -2847,6 +3417,228 @@ __global__ void __launch_bounds__(128) kda_prep_layers_kernel(const MAYA_GRID_CO
     kda_prep_block(b.a[blockIdx.z], blockIdx.x, blockIdx.y);
 }
 
+// ---- A057 (MAYA_GLM_KDA_PREP_A=1): kda_prep's gate half with the row loads issued early (A016 variant a).
+// Nothing but WHERE the loads are issued changes, relative to kda_prep_block above:
+//   (1) the first gate row's four bf16 weight loads and its dt_bias leave BEFORE sv[tid] and the barrier, so their
+//       latency sits inside the barrier's wait (the reference issues the first weight load only after it);
+//   (2) in the row loop the NEXT row's four loads plus its dt_bias are issued before the CURRENT row's warp_sum
+//       (register double buffer, two rows in flight), the last row is peeled so the loop body needs no guard.
+// Arithmetic, the order of the four summands (j = lane, lane+32, lane+64, lane+96 ascending), warp_sum, the sv[]
+// LDS staging and the barrier are verbatim the reference; the conv path (role < 3) is untouched, its eight loads are
+// already independent. Built for head_dim 128 (the KDA shape); the launch site keeps the reference kernel otherwise.
+// Measured on the empty box (A052, interleaved, 20 warmup + 200 events): 43.20 -> 26.88 us per layer, p10 26.56..27.52,
+// bit-exact (0 of 8192 bits differ, 0.000 ulp). Host model: 9 shapes, 448512 values, bit-exact (A016).
+__device__ __forceinline__ void kda_gate_out(const KdaPrepArgs& a, bool is_g1, int h, int c, float acc,
+                                             float dtc, float ssm, int lane) {
+    if (lane == 0) {
+        if (is_g1) {
+            const float v = acc + dtc;
+            a.g1[c] = a.lower_bound * dsigmoid(-v * ssm);
+        } else {
+            a.g2[c] = acc;
+        }
+    }
+}
+
+__device__ __forceinline__ void kda_prep_block_a(const KdaPrepArgs& a, int h, int role) {
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int hd = a.head_dim;
+    const int d_inner = a.n_head * hd;
+    __shared__ float sred[32];
+    __shared__ float sv[128];
+    if (role < 3) {
+        // conv path: unchanged (all its loads are independent and issued together; no downstream dependency to overlap)
+        const int c = h * hd + tid;
+        const int hist = a.d_conv - 1;
+        float* st = a.conv_state + (size_t) role * d_inner * hist + (size_t) hist * c;
+        const float* w = a.conv_w[role] + (size_t) a.d_conv * c;
+        const float xp = a.proj[role][c];
+        float acc = 0.0f;
+        for (int tap = 0; tap < hist; ++tap) acc += w[tap] * st[tap];
+        acc += w[hist] * xp;
+        float y = acc / (1.0f + __expf(-acc));
+        for (int j = 0; j + 1 < hist; ++j) st[j] = st[j + 1];
+        st[hist - 1] = xp;
+        if (role < 2) {
+            const float ss = block_sum(y * y, sred);
+            y = y * rsqrtf(ss + 1e-6f);
+        }
+        a.out[role][c] = y;
+        return;
+    }
+    // roles 3..6: g1; roles 7..10: g2 - a quarter of the head's rows each (32 rows: 8 per warp)
+    const bool is_g1 = role < 7;
+    const int quarter = (role - 3) & 3;
+    const float* in = is_g1 ? a.fa : a.ga;
+    const uint16_t* W = is_g1 ? a.f_b : a.g_b;
+
+    const int rbase = quarter * (hd / 4) + warp * (hd / 16);
+    const int rows = hd / 16;                       // 8 at head_dim 128
+    const uint16_t* wr = W + (size_t) (h * hd + rbase) * hd;
+    const float* dtp = a.dt_bias + (h * hd + rbase);
+
+    // (1) row 0 and its dt_bias are in flight BEFORE the staging store and the barrier: their latency is the
+    //     barrier's wait, not a stall behind it
+    uint16_t p0 = wr[lane], p1 = wr[lane + 32], p2 = wr[lane + 64], p3 = wr[lane + 96];
+    float t0 = dtp[0];
+    sv[tid] = in[tid];
+    __syncthreads();
+    const float ssm = a.ssm_a[h];
+
+    // (2) the next row's four loads + dt_bias leave before this row's reduce
+    int r = 0;
+    for (; r + 1 < rows; ++r) {
+        const uint16_t* wn = wr + (size_t) (r + 1) * hd;
+        const uint16_t n0 = wn[lane], n1 = wn[lane + 32], n2 = wn[lane + 64], n3 = wn[lane + 96];
+        const float tn = dtp[r + 1];
+        float acc = 0.0f;
+        acc += bf(p0) * sv[lane];
+        acc += bf(p1) * sv[lane + 32];
+        acc += bf(p2) * sv[lane + 64];
+        acc += bf(p3) * sv[lane + 96];
+        acc = warp_sum(acc);
+        kda_gate_out(a, is_g1, h, h * hd + rbase + r, acc, t0, ssm, lane);
+        p0 = n0; p1 = n1; p2 = n2; p3 = n3; t0 = tn;
+    }
+    {   // peeled last row: no prefetch, no guard branch in the loop body
+        float acc = 0.0f;
+        acc += bf(p0) * sv[lane];
+        acc += bf(p1) * sv[lane + 32];
+        acc += bf(p2) * sv[lane + 64];
+        acc += bf(p3) * sv[lane + 96];
+        acc = warp_sum(acc);
+        kda_gate_out(a, is_g1, h, h * hd + rbase + r, acc, t0, ssm, lane);
+    }
+}
+
+__global__ void __launch_bounds__(128) kda_prep_a_kernel(const MAYA_GRID_CONSTANT KdaPrepArgs a) {
+    kda_prep_block_a(a, blockIdx.x, blockIdx.y);
+}
+__global__ void __launch_bounds__(128) kda_prep_a_layers_kernel(const MAYA_GRID_CONSTANT KdaPrepBatch b) {
+    kda_prep_block_a(b.a[blockIdx.z], blockIdx.x, blockIdx.y);
+}
+
+// ---- A015 (MAYA_GLM_KDA_A4=1, Fallback =a2): kda_prep's gate half with LPF rows in flight.
+// Same change of *when* the loads are issued as A057's a1 above, one step further: rows 0..LPF-1 (and their
+// dt_bias) are in flight before the sv[] staging store and the barrier, and in the peeled 8-row strip the loads
+// of row r+LPF issue before the reduce of row r, held in a rotating register buffer (compile-time indices, because
+// head_dim 128 makes rows == 8 a constant; the loop is peeled, so no guard branch in the body).
+// Unchanged, byte for byte: the four summands in ascending j = lane, +32, +64, +96, the sv[] LDS staging,
+// warp_sum, the lane-0 g1/g2 stores, the conv roles and every address.  Hence bit-exact by construction.
+// A085 (empty box, interleaved): ref 43.04 -> a2 24.48 (-43.1 %) -> a4 23.36 us (-45.7 %), 0 spill, bit-exact
+// over 49.152 values.  a4 costs 39 VGPR = 6 waves/SIMD = 12 blocks/CU and the grid asks for 11.7 -> a2 (31 VGPR)
+// is the fallback with the full reserve.
+template <int LPF>
+__device__ __forceinline__ void kda_prep_block_an(const KdaPrepArgs& a, int h, int role) {
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int hd = a.head_dim;
+    const int d_inner = a.n_head * hd;
+    __shared__ float sred[32];
+    __shared__ float sv[128];
+    if (role < 3) {
+        // conv path: unchanged (its eight loads are independent and issued together, nothing downstream to overlap)
+        const int c = h * hd + tid;
+        const int hist = a.d_conv - 1;
+        float* st = a.conv_state + (size_t) role * d_inner * hist + (size_t) hist * c;
+        const float* w = a.conv_w[role] + (size_t) a.d_conv * c;
+        const float xp = a.proj[role][c];
+        float acc = 0.0f;
+        for (int tap = 0; tap < hist; ++tap) acc += w[tap] * st[tap];
+        acc += w[hist] * xp;
+        float y = acc / (1.0f + __expf(-acc));
+        for (int j = 0; j + 1 < hist; ++j) st[j] = st[j + 1];
+        st[hist - 1] = xp;
+        if (role < 2) {
+            const float ss = block_sum(y * y, sred);
+            y = y * rsqrtf(ss + 1e-6f);
+        }
+        a.out[role][c] = y;
+        return;
+    }
+    const bool is_g1 = role < 7;
+    const int quarter = (role - 3) & 3;
+    const float* in = is_g1 ? a.fa : a.ga;
+    const uint16_t* W = is_g1 ? a.f_b : a.g_b;
+    const int rbase = quarter * (hd / 4) + warp * (hd / 16);
+    const uint16_t* wr = W + (size_t) (h * hd + rbase) * hd;
+    const float* dtp = is_g1 ? a.dt_bias + (size_t) (h * hd + rbase) : (const float*) nullptr;
+    const float ssm = a.ssm_a[h];
+
+    if (hd == 128) {
+        uint16_t w0[LPF], w1[LPF], w2[LPF], w3[LPF];
+        float t[LPF] = {};
+#pragma unroll
+        for (int k = 0; k < LPF; ++k) {
+            const uint16_t* p = wr + (size_t) k * 128;
+            w0[k] = p[lane]; w1[k] = p[lane + 32]; w2[k] = p[lane + 64]; w3[k] = p[lane + 96];
+            if (is_g1) t[k] = dtp[k];
+        }
+        sv[tid] = in[tid];
+        __syncthreads();
+#pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            const int k = r % LPF;
+            uint16_t n0 = 0, n1 = 0, n2 = 0, n3 = 0;
+            float tn = 0.0f;
+            if (r + LPF < 8) {
+                const uint16_t* p = wr + (size_t) (r + LPF) * 128;
+                n0 = p[lane]; n1 = p[lane + 32]; n2 = p[lane + 64]; n3 = p[lane + 96];
+                if (is_g1) tn = dtp[r + LPF];
+            }
+            float acc = 0.0f;
+            acc += bf(w0[k]) * sv[lane];
+            acc += bf(w1[k]) * sv[lane + 32];
+            acc += bf(w2[k]) * sv[lane + 64];
+            acc += bf(w3[k]) * sv[lane + 96];
+            acc = warp_sum(acc);
+            kda_gate_out(a, is_g1, h, h * 128 + rbase + r, acc, t[k], ssm, lane);
+            if (r + LPF < 8) { w0[k] = n0; w1[k] = n1; w2[k] = n2; w3[k] = n3; t[k] = tn; }
+        }
+        return;
+    }
+    // general head_dim (never live: the engine only runs head_dim 128): the reference loop, so the arm stays correct
+    sv[tid] = in[tid];
+    __syncthreads();
+    for (int r = rbase; r < rbase + hd / 16; ++r) {
+        const int c = h * hd + r;
+        const uint16_t* wrg = W + (size_t) c * hd;
+        float acc = 0.0f;
+        for (int j = lane; j < hd; j += 32) acc += bf(wrg[j]) * sv[j];
+        acc = warp_sum(acc);
+        kda_gate_out(a, is_g1, h, c, acc, is_g1 ? a.dt_bias[c] : 0.0f, ssm, lane);
+    }
+}
+
+__global__ void __launch_bounds__(128) kda_prep_a2_kernel(const MAYA_GRID_CONSTANT KdaPrepArgs a) {
+    kda_prep_block_an<2>(a, blockIdx.x, blockIdx.y);
+}
+__global__ void __launch_bounds__(128) kda_prep_a4_kernel(const MAYA_GRID_CONSTANT KdaPrepArgs a) {
+    kda_prep_block_an<4>(a, blockIdx.x, blockIdx.y);
+}
+__global__ void __launch_bounds__(128) kda_prep_a2_layers_kernel(const MAYA_GRID_CONSTANT KdaPrepBatch b) {
+    kda_prep_block_an<2>(b.a[blockIdx.z], blockIdx.x, blockIdx.y);
+}
+__global__ void __launch_bounds__(128) kda_prep_a4_layers_kernel(const MAYA_GRID_CONSTANT KdaPrepBatch b) {
+    kda_prep_block_an<4>(b.a[blockIdx.z], blockIdx.x, blockIdx.y);
+}
+// MAYA_GLM_KDA_A4: 0/unset = the A057 decision below, 1/4 = a4, 2 or "a2" = a2
+inline int kda_a_depth() {
+    static const int d = [] {
+        const char* v = std::getenv("MAYA_GLM_KDA_A4");
+        if (v == nullptr) return 0;
+        const char* p = (v[0] == 'a' || v[0] == 'A') ? v + 1 : v;
+        const int n = std::atoi(p);
+        // 1 means the documented switch (MAYA_GLM_KDA_A4=1 -> a4); 2 / "a2" is the reserve fallback
+        return n == 1 ? 4 : (n == 4 || n == 2) ? n : 0;
+    }();
+    return d;
+}
+inline void note_kda_an(int d) {
+    static std::atomic<bool> said{false};
+    if (!said.exchange(true))
+        std::fprintf(stderr, "glm_fast kda: LPF=%d gate rows (MAYA_GLM_KDA_A4=%d)\n", d, d);
+}
+
 // one block (head h) of kda_rec; out == nullptr: the state only (a commit's replay)
 __device__ __forceinline__ void kda_rec_block(const float* __restrict__ q, const float* __restrict__ k,
                                               const float* __restrict__ v, const float* __restrict__ g1,
@@ -2932,10 +3724,7 @@ __device__ __forceinline__ float lat_any(const uint16_t* lat, bool q8, int kv_lo
               : lat_f(lat[(size_t) kv_lora * cell + c]);
 }
 // one latent row into its INT8 record: lane l of the warp holding values [32 w, 32 w + 32) stores value c
-__device__ __forceinline__ void lat8_store_warp(float y, uint8_t* rec, int kv_lora, int c, int lane) {
-    float amax = fabsf(y);
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+__device__ __forceinline__ void lat8_store_warp(float y, uint8_t* rec, int kv_lora, int c, int lane, float amax) {
     const __half d16 = __float2half(amax / 127.0f);
     const float d = __half2float(d16);
     const int q = d > 0.0f ? max(-127, min(127, __float2int_rn(y / d))) : 0;
@@ -2943,9 +3732,10 @@ __device__ __forceinline__ void lat8_store_warp(float y, uint8_t* rec, int kv_lo
     if (lane == 0) ((__half*) (rec + kv_lora))[c >> 5] = d16;
 }
 // value c of a latent row y into row `row` of a cache (FP16 rows, or INT8 records written by whole warps)
-__device__ __forceinline__ void lat_put(uint16_t* lat, int64_t row, float y, bool q8, int kv_lora, int c) {
+__device__ __forceinline__ void lat_put(uint16_t* lat, int64_t row, float y, bool q8, int kv_lora, int c,
+                                    float amax) {
     if (q8)
-        lat8_store_warp(y, (uint8_t*) lat + (size_t) lat8_rec_bytes(kv_lora) * row, kv_lora, c, c & 31);
+        lat8_store_warp(y, (uint8_t*) lat + (size_t) lat8_rec_bytes(kv_lora) * row, kv_lora, c, c & 31, amax);
     else
         lat[(size_t) kv_lora * row + c] = lat_h(y);
 }
@@ -2979,11 +3769,15 @@ __global__ void __launch_bounds__(512) dsa_prep_kernel(const MAYA_GRID_CONSTANT 
         const float inv = rsqrtf(ss / (float) a.kv_lora + a.eps);
         if (tid < a.kv_lora) {   // (kv_lora % 32 == 0: whole warps)
             const float y = v * inv * a.kv_norm[tid];
-            if (a.lat != nullptr) lat_put(a.lat, a.p, y, a.lat_q8, a.kv_lora, tid);
+            // A646: one warp amax for all destinations of this value (the same 32 values, so the same
+            // maximum), across DPP/ds_swizzle instead of 5 ds_bpermute - warp_max is the butterfly the
+            // block sums in this file already use on gfx906.
+            const float amax = a.lat_q8 ? warp_max(fabsf(y)) : 0.0f;
+            if (a.lat != nullptr) lat_put(a.lat, a.p, y, a.lat_q8, a.kv_lora, tid, amax);
             if (a.lat_host != nullptr) {   // KV streaming: the host copy, and the block's VRAM slot when it is resident
-                lat_put(a.lat_host, a.p, y, a.lat_q8, a.kv_lora, tid);
+                lat_put(a.lat_host, a.p, y, a.lat_q8, a.kv_lora, tid, amax);
                 const int sl = a.lat_table[a.p / a.lat_page];
-                if (sl >= 0) lat_put(a.lat_slots, (int64_t) sl * a.lat_page + a.p % a.lat_page, y, a.lat_q8, a.kv_lora, tid);
+                if (sl >= 0) lat_put(a.lat_slots, (int64_t) sl * a.lat_page + a.p % a.lat_page, y, a.lat_q8, a.kv_lora, tid, amax);
             }
         }
         return;
@@ -3141,6 +3935,143 @@ __device__ __forceinline__ void dsa_select_block(const float* __restrict__ score
     }
 }
 
+// ---------------------------------------------------------------- A718: the select's radix passes over the CUs
+// The reference's select counts a token's scores in ONE block (183 us at the 131K point, A581/A718).  Counting is
+// integer, so the four 8-bit passes split over the card: one kernel a pass, its blocks cut the pool range, each
+// builds a per-block histogram in LDS and adds it into one global 256-bin histogram; the LAST block of a pass (an
+// atomic ticket - no block waits on another, no barrier) turns that histogram into the next pass's {prefix, mask,
+// need} exactly as the reference's thread 0 does, and zeroes the other buffer.  The cut-off key and the count of its
+// ties come out bit-identical, and the final block runs the reference's steps 2 and 3 (chunk counts, scans, the
+// winners in pool order, the descending bitonic sort) unchanged - so the cells are the reference's bits.
+struct SelScratch {
+    unsigned hist[2][256];
+    unsigned pre[2][4];   // [0] prefix, [1] mask, [2] need, [3] unused
+    unsigned cut[2];      // the last pass's prefix, and how many of its ties are still to take
+    unsigned counter;     // the per-pass ticket (the last block resets it)
+};
+
+__global__ void __launch_bounds__(256) sel_hist_kernel(const float* __restrict__ score, int n_vis,
+                                                       const unsigned* __restrict__ pre_in, unsigned a_prefix,
+                                                       unsigned a_mask, int a_need, unsigned* __restrict__ hist_cur,
+                                                       unsigned* __restrict__ hist_next,
+                                                       unsigned* __restrict__ pre_out, unsigned* __restrict__ cut,
+                                                       unsigned* __restrict__ counter, int shift) {
+    __shared__ unsigned s_h[256];
+    __shared__ int s_last;
+    const int tid = threadIdx.x;
+    unsigned prefix = a_prefix, mask = a_mask;
+    int need = a_need;
+    if (pre_in != nullptr) {
+        prefix = pre_in[0];
+        mask = pre_in[1];
+        need = (int) pre_in[2];
+    }
+    s_h[tid] = 0u;
+    __syncthreads();
+    const int nb = (n_vis + gridDim.x - 1) / gridDim.x;   // a contiguous chunk a block (the reference's chunking of
+    const int lo = min(n_vis, (int) blockIdx.x * nb);     // its per-thread runs, one level up)
+    const int hi = min(n_vis, lo + nb);
+    for (int i = lo + tid; i < hi; i += blockDim.x) {
+        const unsigned k = maya::kernels::dsa::score_key(score[i]);
+        if ((k & mask) == prefix) atomicAdd(&s_h[(k >> shift) & 255u], 1u);
+    }
+    __syncthreads();
+    if (s_h[tid]) atomicAdd(&hist_cur[tid], s_h[tid]);
+    __threadfence();
+    __syncthreads();
+    if (tid == 0) {
+        s_last = atomicAdd(counter, 1u) == (unsigned) gridDim.x - 1 ? 1 : 0;
+        if (s_last) *counter = 0u;   // (the last block: every other block has already ticked and fenced)
+    }
+    __syncthreads();
+    if (!s_last) return;
+    s_h[tid] = hist_cur[tid];
+    __syncthreads();
+    if (tid == 0) {   // the reference's descending scan over the 256 bins
+        for (int b = 255; b >= 0; --b) {
+            const int c = (int) s_h[b];
+            if (c >= need) {
+                pre_out[0] = prefix | ((unsigned) b << shift);
+                pre_out[1] = mask | (255u << shift);
+                pre_out[2] = (unsigned) need;
+                break;
+            }
+            need -= c;
+        }
+        if (shift == 0) {   // the last pass: the cut-off key itself and its ties
+            cut[0] = pre_out[0];
+            cut[1] = pre_out[2];
+        }
+    }
+    __syncthreads();
+    hist_next[tid] = 0u;
+}
+
+__global__ void __launch_bounds__(1024) sel_final_kernel(const float* __restrict__ score, int n_vis, int kpool,
+                                                         int top, int n_sel, int pos, int* __restrict__ cells,
+                                                         const SelScratch* __restrict__ sc) {
+    constexpr int NT = 1024;
+    __shared__ int s_gt[NT], s_eq[NT];
+    __shared__ unsigned long long s_win[NT];
+    const int tid = threadIdx.x;
+    for (int i = tid; i < n_sel; i += NT) cells[i] = -1;
+    const unsigned cut = sc->cut[0];
+    const int need_eq = (int) sc->cut[1];
+    // select_top_pools' step 2: the winners in pool order (the same chunks as the reference's)
+    const int chunk = (n_vis + NT - 1) / NT;
+    const int lo = min(n_vis, tid * chunk), hi = min(n_vis, lo + chunk);
+    int gt = 0, eq = 0;
+    for (int i = lo; i < hi; ++i) {
+        const unsigned k = maya::kernels::dsa::score_key(score[i]);
+        gt += k > cut;
+        eq += k == cut;
+    }
+    s_gt[tid] = gt;
+    s_eq[tid] = eq;
+    __syncthreads();
+    for (int off = 1; off < NT; off <<= 1) {   // inclusive scans of both counts
+        int a = 0, b = 0;
+        if (tid >= off) {
+            a = s_gt[tid - off];
+            b = s_eq[tid - off];
+        }
+        __syncthreads();
+        s_gt[tid] += a;
+        s_eq[tid] += b;
+        __syncthreads();
+    }
+    const int n_gt = s_gt[NT - 1];   // == top - need_eq
+    int og = s_gt[tid] - gt, oe = s_eq[tid] - eq;
+    for (int i = lo; i < hi; ++i) {
+        const unsigned k = maya::kernels::dsa::score_key(score[i]);
+        const unsigned long long w = ((unsigned long long) k << 32) | (unsigned long long) (~(unsigned) i);
+        if (k > cut) {
+            s_win[og++] = w;
+        } else if (k == cut) {
+            if (oe < need_eq) s_win[n_gt + oe] = w;
+            ++oe;
+        }
+    }
+    // A718: the ranks WITHOUT a sort.  A winner's rank is the number of winners that outrank it, and the packed key
+    // (key << 32 | ~index) orders exactly as the reference's bitonic does (score descending, ties by the lower pool
+    // index) - so `top` independent counting loops of `top` steps replace the 45 block-wide bitonic rounds.
+    __syncthreads();
+    if (tid < top) {
+        const unsigned long long w = s_win[tid];
+        int rank = 0;
+        for (int q = 0; q < top; ++q) rank += s_win[q] > w;
+        const int p = (int) ~(unsigned) (w & 0xffffffffull);
+        for (int m = 0; m < kpool; ++m) cells[rank * kpool + m] = p * kpool + m;
+    }
+    __syncthreads();
+    if (tid == 0) {   // the tail, as the reference's
+        for (int m = 0; m < kpool - 1; ++m) {
+            const int cell = n_vis * kpool + m;
+            if (cell <= pos) cells[top * kpool + m] = cell;
+        }
+    }
+}
+
 // One block per head: q_abs = wk_b_h . q_h (kv_lora rows of qk_nope), scores over the selected latents,
 // softmax, ctx, out = wv_b_h . ctx (v_head rows of kv_lora), q8_1 of out.
 __global__ void __launch_bounds__(256) mla_kernel(const float* __restrict__ q, const uint16_t* __restrict__ wk_b,
@@ -3226,6 +4157,62 @@ __global__ void __launch_bounds__(256) headwise_gemv_kernel(const uint16_t* __re
     for (int j = 0; j < 4; ++j) {
         const int row = row0 + warp * 4 + j;
         const float s = row_dot_bf16(W + (size_t) row * K, x, K, lane);
+        if (lane == 0) s_o[warp * 4 + j] = s;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        const float v = s_o[lane];
+        if (out) out[row0 + lane] = v;
+        if (q8) q8_1_store_warp(v, q8 + row0 / 32, lane);
+    }
+}
+
+// ---- A054 (MAYA_GLM_HEADWISE_P2=1): the same head-wise GEMV with the k-loop outside the row loop.  The activation
+// pair of a lane's trip is row-independent, so ONE float4 pair serves all four rows the warp owns, and two rows'
+// weight vectors are issued together so one drain covers two rows.  Arithmetic, reduction and store are the
+// reference's: every row keeps its own accumulator, the k order (lane, lane+32, ...) and the same 8-term expression
+// per trip, so the values are the reference's bit for bit (A051: 0 of 32768/16384 floats and 512 q8_1 blocks differ).
+// Measured on the card (A051, harness, -ffp-contract=off): 51.20 -> 29.92 us (mla_q_abs) and 95.68 -> 41.60 us
+// (mla_out), 356 instead of 480 instructions, 32 instead of 24 VGPR, no spill.
+__global__ void __launch_bounds__(256) headwise_gemv_p2_kernel(const uint16_t* __restrict__ W, const float* __restrict__ in,
+                                                              int R, int K, float* __restrict__ out,
+                                                              block_q8_1* __restrict__ q8, int nrows) {
+    __shared__ float s_o[32];
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int row0 = blockIdx.x * 32;   // R % 32 == 0: a block never straddles heads
+    // A430: a spare block (grid nudged out of the 509..512 dispatch-stall band) has row0 >= nrows and must
+    // not read past the weight matrix. Uniform per block, before any barrier, no store.
+    if (row0 >= nrows) return;
+    const int h = row0 / R;
+    const float* x = in + (size_t) h * K;
+    const float4* x4 = (const float4*) x;
+    const int nk = K >> 3;
+    const uint4* r8[4];
+    float acc[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        acc[j] = 0.0f;
+        r8[j] = (const uint4*) (W + (size_t) (row0 + warp * 4 + j) * K);
+    }
+    for (int k = lane; k < nk; k += 32) {
+        const float4 a = x4[2 * k], b = x4[2 * k + 1];   // one activation pair for all four rows
+#pragma unroll
+        for (int jp = 0; jp < 2; ++jp) {
+            const uint4 w0 = r8[2 * jp][k];              // both issued before the waitcnt
+            const uint4 w1 = r8[2 * jp + 1][k];
+            acc[2 * jp] += __uint_as_float(w0.x << 16) * a.x + __uint_as_float(w0.x & 0xffff0000u) * a.y +
+                           __uint_as_float(w0.y << 16) * a.z + __uint_as_float(w0.y & 0xffff0000u) * a.w +
+                           __uint_as_float(w0.z << 16) * b.x + __uint_as_float(w0.z & 0xffff0000u) * b.y +
+                           __uint_as_float(w0.w << 16) * b.z + __uint_as_float(w0.w & 0xffff0000u) * b.w;
+            acc[2 * jp + 1] += __uint_as_float(w1.x << 16) * a.x + __uint_as_float(w1.x & 0xffff0000u) * a.y +
+                               __uint_as_float(w1.y << 16) * a.z + __uint_as_float(w1.y & 0xffff0000u) * a.w +
+                               __uint_as_float(w1.z << 16) * b.x + __uint_as_float(w1.z & 0xffff0000u) * b.y +
+                               __uint_as_float(w1.w << 16) * b.z + __uint_as_float(w1.w & 0xffff0000u) * b.w;
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const float s = warp_sum(acc[j]);
         if (lane == 0) s_o[warp * 4 + j] = s;
     }
     __syncthreads();
@@ -3392,6 +4379,362 @@ __global__ void __launch_bounds__(256) mla_split_kernel(const float* __restrict_
 #pragma unroll 8
         for (int s = 0; s < MLA_CHUNK; ++s) acc += sS[hh * MLA_CHUNK + s] * lat_f(sL[s * kv_lora + c]);
         pm[(size_t) hh * (kv_lora + 2) + c] = acc;
+    }
+}
+
+// ---------------------------------------------------------------- A693 (VarD_VStage_VEC_NG_U4): bit-exact mla_split_kernel
+// Vectorized 8-elem staging (uint2+scale / uint4 -> ds_write_b128) + NG score loop (kv_lora == 512, skip cell<0)
+// + 8-col vectorized PV loop (ds_read_b128, unroll 4). Exact same per-element fp32 arithmetic and reduction order.
+__global__ void __launch_bounds__(256) mla_split_vopt_kernel(const float* __restrict__ q_abs,
+                                                             const uint16_t* __restrict__ lat,
+                                                             const int* __restrict__ cells, int n_sel, int n_head,
+                                                             int qk_nope, int kv_lora, float* __restrict__ part,
+                                                             bool q8) {
+    extern __shared__ float smem[];
+    uint16_t* sL = (uint16_t*) smem;                   // MLA_CHUNK x kv_lora, FP16
+    float* sS = smem + MLA_CHUNK * kv_lora / 2;        // MLA_HPB x MLA_CHUNK scores -> weights
+    __shared__ int s_cell[MLA_CHUNK];
+    const int b = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, nw = blockDim.x >> 5;
+    const int h0 = blockIdx.y * MLA_HPB, nh = min(MLA_HPB, n_head - h0);
+    const int s0 = b * MLA_CHUNK;
+    const int ns = min(MLA_CHUNK, n_sel - s0);
+    if (tid < MLA_CHUNK) s_cell[tid] = tid < ns ? cells[s0 + tid] : -1;
+    __syncthreads();
+    const int cpb = kv_lora >> 3;
+    const int n_chunks8 = MLA_CHUNK * cpb;
+    if (q8) {
+        const size_t rec_b = (size_t) lat8_rec_bytes(kv_lora);
+        const uint8_t* lat_u8 = (const uint8_t*) lat;
+        for (int g = tid; g < n_chunks8; g += blockDim.x) {
+            const int s = g / cpb;
+            const int cg = g - s * cpb;
+            const int c = cg << 3;
+            const int cell = s_cell[s];
+            uint4 out;
+            if (cell < 0) {
+                out = make_uint4(0, 0, 0, 0);
+            } else {
+                const uint8_t* rec = lat_u8 + rec_b * (size_t) cell;
+                const uint2 raw = *(const uint2*) (rec + c);
+                const int8_t* qb = (const int8_t*) &raw;
+                const float sc = __half2float(((const __half*) (rec + kv_lora))[c >> 5]);
+                uint16_t* h = (uint16_t*) &out;
+#pragma unroll
+                for (int k = 0; k < 8; ++k) h[k] = lat_h((float) qb[k] * sc);
+            }
+            *(uint4*) (sL + s * kv_lora + c) = out;
+        }
+    } else {
+        for (int g = tid; g < n_chunks8; g += blockDim.x) {
+            const int s = g / cpb;
+            const int cg = g - s * cpb;
+            const int c = cg << 3;
+            const int cell = s_cell[s];
+            uint4 out = cell < 0 ? make_uint4(0, 0, 0, 0)
+                                 : *(const uint4*) (lat + (size_t) kv_lora * cell + c);
+            *(uint4*) (sL + s * kv_lora + c) = out;
+        }
+    }
+    __syncthreads();
+    const float scale = rsqrtf((float) qk_nope);
+    for (int hh = warp; hh < nh; hh += nw) {
+        float q[16];
+        const float* qh = q_abs + (size_t) kv_lora * (h0 + hh);
+#pragma unroll
+        for (int j = 0; j < 16; ++j) q[j] = qh[lane + 32 * j];
+        for (int s = 0; s < MLA_CHUNK; ++s) {
+            if (s_cell[s] < 0) {
+                if (lane == 0) sS[hh * MLA_CHUNK + s] = -INFINITY;
+                continue;
+            }
+            float acc = 0.0f;
+            const uint16_t* row = sL + s * kv_lora + lane;
+#pragma unroll
+            for (int j = 0; j < 16; ++j) acc += q[j] * lat_f(row[32 * j]);
+            acc = warp_sum(acc);
+            if (lane == 0) sS[hh * MLA_CHUNK + s] = acc * scale;
+        }
+    }
+    __syncthreads();
+    float* pm = part + ((size_t) b * n_head + h0) * (kv_lora + 2);
+    for (int hh = warp; hh < nh; hh += nw) {
+        const float v = lane < MLA_CHUNK ? sS[hh * MLA_CHUNK + lane] : -INFINITY;
+        const float m = warp_max(v);
+        const float e = (v == -INFINITY) ? 0.0f : expf(v - m);
+        const float l = warp_sum(e);
+        if (lane < MLA_CHUNK) sS[hh * MLA_CHUNK + lane] = e;
+        if (lane == 0) {
+            pm[(size_t) hh * (kv_lora + 2) + kv_lora] = m;
+            pm[(size_t) hh * (kv_lora + 2) + kv_lora + 1] = l;
+        }
+    }
+    __syncthreads();
+    const int g = tid % cpb, hb = tid / cpb;
+    const int hs = blockDim.x / cpb;
+    for (int hh = hb; hh < nh; hh += hs) {
+        float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#pragma unroll 4
+        for (int s = 0; s < MLA_CHUNK; ++s) {
+            const float w = sS[hh * MLA_CHUNK + s];
+            const uint4 v = *(const uint4*) (sL + s * kv_lora + 8 * g);
+            const uint16_t* hv = (const uint16_t*) &v;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) acc[j] += w * lat_f(hv[j]);
+        }
+        float* pmr = pm + (size_t) hh * (kv_lora + 2) + 8 * g;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) pmr[j] = acc[j];
+    }
+}
+
+// ---------------------------------------------------------------- A014 (MAYA_GLM_MLA_D4=1): staged latents, D=4
+// The reference's staging copy pays one s_waitcnt vmcnt(0) per element: load -> store -> wait -> next.  Here a
+// thread keeps D elements in flight and group g+1's loads are issued before group g's stores drain, so the round
+// trips overlap.  Value and layout are the reference's element for element (element i receives what the
+// reference's expression gives for i), so the arithmetic is bit-exact; A085 measured 136.16 -> 113.60 us (-16.6 %)
+// at n_sel 32 / kv_lora 512, bit-exact on 32.896 values, VGPR and LDS unchanged (1 block a CU stays).
+// The fast path needs a full chunk and an exact split: a guard (even a select) lets the compiler sink the load
+// into a branch and eats the overlap, so a padded chunk falls back to the reference's copy loop.
+template <int D, bool Q8>
+__device__ __forceinline__ void stage_latents(uint16_t* sL, const uint16_t* const* s_row, int tid, int step,
+                                              int kv_lora, int total) {
+    const int G = total / (step * D);                  // exact, the caller checked
+    auto fetch = [&](int i) -> uint16_t {
+        const int s = i / kv_lora, c = i - s * kv_lora;
+        return Q8 ? lat_h(lat8_f((const uint8_t*) s_row[s], kv_lora, c)) : s_row[s][c];
+    };
+    uint16_t cur[D];
+#pragma unroll
+    for (int d = 0; d < D; ++d) cur[d] = fetch(tid + d * step);
+    for (int g = 1; g < G; ++g) {
+        uint16_t nxt[D];
+#pragma unroll
+        for (int d = 0; d < D; ++d) nxt[d] = fetch(tid + (g * D + d) * step);   // issued before the stores
+#pragma unroll
+        for (int d = 0; d < D; ++d) sL[tid + ((g - 1) * D + d) * step] = cur[d];
+#pragma unroll
+        for (int d = 0; d < D; ++d) cur[d] = nxt[d];
+    }
+#pragma unroll
+    for (int d = 0; d < D; ++d) sL[tid + ((G - 1) * D + d) * step] = cur[d];
+}
+
+__global__ void __launch_bounds__(256) mla_split_a4_kernel(const float* __restrict__ q_abs,
+                                                           const uint16_t* __restrict__ lat,
+                                                           const int* __restrict__ cells, int n_sel, int n_head,
+                                                           int qk_nope, int kv_lora, float* __restrict__ part, bool q8) {
+    extern __shared__ float smem[];
+    uint16_t* sL = (uint16_t*) smem;                   // MLA_CHUNK x kv_lora, FP16
+    float* sS = smem + MLA_CHUNK * kv_lora / 2;        // MLA_HPB x MLA_CHUNK scores -> weights
+    __shared__ int s_cell[MLA_CHUNK];
+    __shared__ const uint16_t* s_row[MLA_CHUNK];       // 256 B: this chunk's row bases
+    const int b = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, nw = blockDim.x >> 5;
+    const int h0 = blockIdx.y * MLA_HPB, nh = min(MLA_HPB, n_head - h0);
+    const int s0 = b * MLA_CHUNK;
+    const int ns = min(MLA_CHUNK, n_sel - s0);
+    if (tid < MLA_CHUNK) {
+        const int cell = tid < ns ? cells[s0 + tid] : -1;
+        const int cc = cell < 0 ? 0 : cell;            // a padded cell reads row 0, its value is never used
+        s_cell[tid] = cell;
+        s_row[tid] = q8 ? (const uint16_t*) ((const uint8_t*) lat + (size_t) lat8_rec_bytes(kv_lora) * cc)
+                        : lat + (size_t) kv_lora * cc;
+    }
+    __syncthreads();
+    const int total = MLA_CHUNK * kv_lora;
+    const int step = blockDim.x;
+    if (ns == MLA_CHUNK && total % (step * 4) == 0 && total >= step * 4) {
+        if (q8) stage_latents<4, true>(sL, s_row, tid, step, kv_lora, total);
+        else stage_latents<4, false>(sL, s_row, tid, step, kv_lora, total);
+    } else {
+        for (int i = tid; i < total; i += step) {      // a multi-chunk call's tail: the reference's copy
+            const int s = i / kv_lora, c = i - s * kv_lora;
+            const int cell = s_cell[s];
+            sL[i] = cell < 0 ? (uint16_t) 0
+                             : q8 ? lat_h(lat_any(lat, true, kv_lora, cell, c)) : lat[(size_t) kv_lora * cell + c];
+        }
+    }
+    __syncthreads();
+    // the reference's atoms, in the reference's order (bit-exact by construction)
+    const float scale = rsqrtf((float) qk_nope);
+    for (int hh = warp; hh < nh; hh += nw) {
+        float q[16];
+        const float* qh = q_abs + (size_t) kv_lora * (h0 + hh);
+#pragma unroll
+        for (int j = 0; j < 16; ++j) q[j] = (lane + 32 * j) < kv_lora ? qh[lane + 32 * j] : 0.0f;
+        for (int s = 0; s < MLA_CHUNK; ++s) {
+            float acc = 0.0f;
+#pragma unroll
+            for (int j = 0; j < 16; ++j)
+                if (lane + 32 * j < kv_lora) acc += q[j] * lat_f(sL[s * kv_lora + lane + 32 * j]);
+            acc = warp_sum(acc);
+            if (lane == 0) sS[hh * MLA_CHUNK + s] = s_cell[s] >= 0 ? acc * scale : -INFINITY;
+        }
+    }
+    __syncthreads();
+    float* pm = part + ((size_t) b * n_head + h0) * (kv_lora + 2);
+    for (int hh = warp; hh < nh; hh += nw) {
+        const float v = lane < MLA_CHUNK ? sS[hh * MLA_CHUNK + lane] : -INFINITY;
+        const float m = warp_max(v);
+        const float e = (v == -INFINITY) ? 0.0f : expf(v - m);
+        const float l = warp_sum(e);
+        if (lane < MLA_CHUNK) sS[hh * MLA_CHUNK + lane] = e;
+        if (lane == 0) {
+            pm[(size_t) hh * (kv_lora + 2) + kv_lora] = m;
+            pm[(size_t) hh * (kv_lora + 2) + kv_lora + 1] = l;
+        }
+    }
+    __syncthreads();
+    for (int i = tid; i < nh * kv_lora; i += blockDim.x) {
+        const int hh = i / kv_lora, c = i - hh * kv_lora;
+        float acc = 0.0f;
+#pragma unroll 8
+        for (int s = 0; s < MLA_CHUNK; ++s) acc += sS[hh * MLA_CHUNK + s] * lat_f(sL[s * kv_lora + c]);
+        pm[(size_t) hh * (kv_lora + 2) + c] = acc;
+    }
+}
+inline bool mla_d4_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("MAYA_GLM_MLA_D4");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    return on;
+}
+inline void note_mla_d4() {
+    static std::atomic<bool> said{false};
+    if (!said.exchange(true))
+        std::fprintf(stderr, "glm_fast mla: D=4 latent staging (MAYA_GLM_MLA_D4=1)\n");
+}
+
+// ---- the same split attention, arm 4 of A047/A048 (MAYA_GLM_MLA_DOT2=1): chunking, staging order, the chunk's
+// max/exp/sum and the merge are mla_split_kernel's; two inner loops change and one is vectorised:
+//   score loop  lane l owns the 16 halves [16l, 16l+16) of a row -> 2 x ds_read_b128 + 8 x v_dot2_f32_f16 (q as
+//               f16 hi + f16 lo, scaled 2^11; the pair product is exact in f32, so the error stays at q's f16
+//               representation with the hi/lo pair instead of a single cast's 2^-11)
+//   PV loop     one thread covers 8 adjacent columns -> 1 x ds_read_b128 per (thread, cell) instead of 8 ds_read_u16;
+//               the per-column sum over s stays in the order 0..31 with the same expression, so it is bit-exact
+//   staging     16 bytes a lane (mla_split2_kernel's V path, the same halves); q8 rows decode element by element
+// A048 on the free card (engine flags): 36.38 / 102.34 / 287.78 us at n_sel 32 / 832 / 2048 against 110.61 / 255.83 /
+// 685.11 us; max_abs 3-5 ulp, KL <= 8.8e-14 nats, PV bit-identical.  Assumes kv_lora == MLA_KV == 512 (the decode
+// path) - the host only dispatches it there; 16 halves a lane cover exactly 512 with 32 lanes.
+constexpr float MLA_LO_SCALE = 2048.0f;
+// acc = a.x*b.x + a.y*b.y + acc in one instruction, f32 accumulator; elsewhere the same sum spelled out in f32
+__device__ __forceinline__ float mla_dot2(float acc, uint32_t a, uint32_t b) {
+#if defined(MAYA_USE_HIP) && defined(__gfx906__)
+    asm volatile("v_dot2_f32_f16 %0, %1, %2, %0" : "+v"(acc) : "v"(a), "v"(b));
+    return acc;
+#else
+    const float2 fa = __half22float2(*(const __half2*) &a), fb = __half22float2(*(const __half2*) &b);
+    return acc + fa.x * fb.x + fa.y * fb.y;
+#endif
+}
+__device__ __forceinline__ void mla_q_split(float a, float b, uint32_t& hi, uint32_t& lo) {
+    const __half2 h = __floats2half2_rn(a, b);
+    const float2 r = __half22float2(h);
+    const __half2 l = __floats2half2_rn((a - r.x) * MLA_LO_SCALE, (b - r.y) * MLA_LO_SCALE);
+    hi = *(const uint32_t*) &h;
+    lo = *(const uint32_t*) &l;
+}
+__global__ void __launch_bounds__(256) mla_split_dot2_kernel(const float* __restrict__ q_abs,
+                                                             const uint16_t* __restrict__ lat,
+                                                             const int* __restrict__ cells, int n_sel, int n_head,
+                                                             int qk_nope, int kv_lora, float* __restrict__ part,
+                                                             bool q8) {
+    extern __shared__ float smem[];
+    uint16_t* sL = (uint16_t*) smem;                   // MLA_CHUNK x kv_lora, FP16
+    float* sS = smem + MLA_CHUNK * kv_lora / 2;        // MLA_HPB x MLA_CHUNK scores -> weights
+    __shared__ int s_cell[MLA_CHUNK];
+    const int b = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, nw = blockDim.x >> 5;
+    const int h0 = blockIdx.y * MLA_HPB, nh = min(MLA_HPB, n_head - h0);
+    const int s0 = b * MLA_CHUNK;
+    const int ns = min(MLA_CHUNK, n_sel - s0);
+    if (tid < MLA_CHUNK) s_cell[tid] = tid < ns ? cells[s0 + tid] : -1;
+    __syncthreads();
+    // the same halves as mla_split_kernel's element loop, 16 bytes a lane when the rows allow it
+    if (!q8 && kv_lora % 8 == 0 && ((size_t) lat & 15) == 0) {
+        const int per = kv_lora / 8;
+        for (int i = tid; i < MLA_CHUNK * per; i += blockDim.x) {
+            const int r = i / per, c8 = i - r * per;
+            const int cell = s_cell[r];
+            ((uint4*) sL)[i] = cell < 0 ? make_uint4(0u, 0u, 0u, 0u)
+                                        : ((const uint4*) (lat + (size_t) kv_lora * cell))[c8];
+        }
+    } else {
+        for (int i = tid; i < MLA_CHUNK * kv_lora; i += blockDim.x) {
+            const int r = i / kv_lora, c = i - r * kv_lora;
+            const int cell = s_cell[r];
+            sL[i] = cell < 0 ? (uint16_t) 0
+                             : q8 ? lat_h(lat_any(lat, true, kv_lora, cell, c)) : lat[(size_t) kv_lora * cell + c];
+        }
+    }
+    __syncthreads();
+    const float scale = rsqrtf((float) qk_nope);
+    // scores: a warp per head; lane l owns the 16 halves [16l, 16l+16), so a row is 2 x ds_read_b128
+    for (int hh = warp; hh < nh; hh += nw) {
+        const float4* qh = (const float4*) (q_abs + (size_t) kv_lora * (h0 + hh)) + 4 * lane;
+        const float4 q0 = qh[0], q1 = qh[1], q2 = qh[2], q3 = qh[3];   // 16 f32, 64 B a lane
+        uint32_t qhi[8], qlo[8];
+        mla_q_split(q0.x, q0.y, qhi[0], qlo[0]);
+        mla_q_split(q0.z, q0.w, qhi[1], qlo[1]);
+        mla_q_split(q1.x, q1.y, qhi[2], qlo[2]);
+        mla_q_split(q1.z, q1.w, qhi[3], qlo[3]);
+        mla_q_split(q2.x, q2.y, qhi[4], qlo[4]);
+        mla_q_split(q2.z, q2.w, qhi[5], qlo[5]);
+        mla_q_split(q3.x, q3.y, qhi[6], qlo[6]);
+        mla_q_split(q3.z, q3.w, qhi[7], qlo[7]);
+        for (int s = 0; s < MLA_CHUNK; ++s) {
+            const uint16_t* row = sL + s * kv_lora + 16 * lane;
+            const uint4 v0 = *(const uint4*) row;              // halves 16l + 0..7
+            const uint4 v1 = *(const uint4*) (row + 8);        // halves 16l + 8..15
+            const uint32_t p[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
+            float ah0 = 0.0f, ah1 = 0.0f, al0 = 0.0f, al1 = 0.0f;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                if (i & 1) {
+                    ah1 = mla_dot2(ah1, qhi[i], p[i]);
+                    al1 = mla_dot2(al1, qlo[i], p[i]);
+                } else {
+                    ah0 = mla_dot2(ah0, qhi[i], p[i]);
+                    al0 = mla_dot2(al0, qlo[i], p[i]);
+                }
+            }
+            float acc = (ah0 + ah1) + (al0 + al1) * (1.0f / MLA_LO_SCALE);
+            acc = warp_sum(acc);
+            if (lane == 0) sS[hh * MLA_CHUNK + s] = s_cell[s] >= 0 ? acc * scale : -INFINITY;
+        }
+    }
+    __syncthreads();
+    // per head: the chunk's max and sum; the scores become exp-weights (unchanged)
+    float* pm = part + ((size_t) b * n_head + h0) * (kv_lora + 2);
+    for (int hh = warp; hh < nh; hh += nw) {
+        const float v = lane < MLA_CHUNK ? sS[hh * MLA_CHUNK + lane] : -INFINITY;
+        const float m = warp_max(v);
+        const float e = (v == -INFINITY) ? 0.0f : expf(v - m);
+        const float l = warp_sum(e);
+        if (lane < MLA_CHUNK) sS[hh * MLA_CHUNK + lane] = e;
+        if (lane == 0) {
+            pm[(size_t) hh * (kv_lora + 2) + kv_lora] = m;
+            pm[(size_t) hh * (kv_lora + 2) + kv_lora + 1] = l;
+        }
+    }
+    __syncthreads();
+    // exp-weighted context: 8 adjacent columns a thread, one LDS read per (thread, cell); same sum order per column
+    {
+        const int cpb = kv_lora / 8;                     // column groups (64 at kv_lora 512)
+        const int g = tid % cpb, hb = tid / cpb;         // hb = this thread's head slot
+        const int hs = blockDim.x / cpb;                 // threads per column group -> head slots
+        for (int hh = hb; hh < nh; hh += hs) {
+            float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+            for (int s = 0; s < MLA_CHUNK; ++s) {
+                const float w = sS[hh * MLA_CHUNK + s];
+                const uint4 v = *(const uint4*) (sL + s * kv_lora + 8 * g);
+                const uint16_t* hv = (const uint16_t*) &v;
+#pragma unroll
+                for (int j = 0; j < 8; ++j) acc[j] += w * lat_f(hv[j]);   // same expression as the reference
+            }
+            float* pmr = pm + (size_t) hh * (kv_lora + 2) + 8 * g;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) pmr[j] = acc[j];
+        }
     }
 }
 
@@ -4051,12 +5394,11 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_kernel(const MAYA_GRI
     if (tid == 0)
         bad = a.fast && a.d.route_err_d != nullptr ? (*a.d.route_err_d != 0 ? 1 : 0)
                                                    : (a.d.route_error != nullptr && *a.d.route_error != 0 ? 1 : 0);
-    // ROUTE_FAST: the FFN input out to the request's slot now (this route's slot: seq is this kernel's to advance),
-    // its PCIe writes beside the selection instead of after the plan - whether or not the CPU lane takes an expert
-    if (a.fast) {
-        MoeRequest* rq0 = ring_entry(a.d.ring, *a.d.seq + 1, a.d.ring_n, a.d.ring_stride);
-        for (int e = tid; e < a.n_embd; e += ROUTE_THREADS) rq0->x[e] = a.x[e];
-    }
+    // A144: the FFN input is NOT copied here.  A slot's x is read by exactly two consumers, the CPU lane and the
+    // helper, and both work off this route's cpu mask (glm_fast_path.cu:6092 -> :6126/:6139/:6182, :3330/:3342,
+    // :3481) - an erroring route never reaches them (:5757).  Whether the route hands an expert out is known only
+    // after the selection, so the copy sits at the plan's output below (s_cpu != 0), where the pre-ROUTE_FAST order
+    // had it: the same 16 KiB of the same values, for the routes that read them instead of all 42 per token.
     __syncthreads();
     // the CPU lane's frequency counts age: every 4096 routes all of them halve (the whole block, before any use)
     if (a.cpu_plan != 0ull && a.d.dcnt != nullptr && ((*a.d.seq + 1) & 4095u) == 0u)
@@ -4468,7 +5810,9 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_kernel(const MAYA_GRI
         a.d.fetch_src[tid] = on ? s_fsrc[tid] : 0ull;
     }
     MoeRequest* rq = ring_entry(a.d.ring, s_seq, a.d.ring_n, a.d.ring_stride);
-    if (s_cpu != 0u && !a.fast)
+    // A144: also on the fast path - a slot's x is written on the one condition that makes it readable at all:
+    // this route hands at least one expert to the host (cpu mask).  Same bytes, same values, same order.
+    if (s_cpu != 0u)
         for (int e = tid; e < a.n_embd; e += ROUTE_THREADS) rq->x[e] = a.x[e];
     // the request's fields before x: put together in shared memory by thread 0, then out over PCIe in 8-byte words by
     // as many threads at once (thread 0's ~70 scalar stores to host memory one after another were most of the
@@ -4634,12 +5978,16 @@ __global__ void moe_cpu_wait_streams_kernel(MoeDev d, int n_embd, const float* p
     if (tid == 0) {
         const long long t0 = clock64();
         while (r->seq != s_need) {
-            if (clock64() - t0 > (1ll << 36)) { wait_gave_up(d.wait_diag, 3u, s_need, r->seq); break; }
+            if (clock64() - t0 > (1ll << 36)) { if (blockIdx.x == 0) wait_gave_up(d.wait_diag, 3u, s_need, r->seq); break; }
         }
         __threadfence_system();
     }
     __syncthreads();
-    for (int e = tid; e < n_embd; e += blockDim.x) {
+    // A339 (A156-a form): every block polls the answer itself and adds its share of the n_embd values, so the
+    // dependent host-mapped reads spread over the grid instead of running as four rounds in one block.
+    // Each element keeps exactly one writer -> the same bytes, the same order per element (bit-exact).
+    const int stride = blockDim.x * gridDim.x;
+    for (int e = blockIdx.x * blockDim.x + tid; e < n_embd; e += stride) {
         const float v = ((volatile const CpuAnswer*) r)->part[e];
         for (int j = 0; j < hc; ++j) R[(size_t) j * n_embd + e] += s_post[j] * v;
     }
@@ -4927,6 +6275,13 @@ moe_gate_up_kernel(MoeDev d, int k, int n_embd, int n_ff, float limit,
 #if GLMF_SM60
     if constexpr (sm60_sign_on<TG>) rows_dot<TG, 2 * RPW, true>(rows, xg, n_embd, lane, tab, s, s_sg); else
 #endif
+#if defined(MAYA_USE_HIP)
+    if constexpr (TG == 22) {
+        // A715: q4/s4 der naechsten k-Iteration in flight (nur die Live-Form 4096x2048, sonst rows_dot)
+        if (g_gu22_pf_d != 0 && n_embd == 4096) rows_dot_iq2s_pf<2 * RPW>(rows, xg, lane, tab, s);
+        else rows_dot<TG, 2 * RPW>(rows, xg, n_embd, lane, tab, s);
+    } else
+#endif
     rows_dot<TG, 2 * RPW>(rows, xg, n_embd, lane, tab, s);
     if (lane == 0) {
 #pragma unroll
@@ -4947,11 +6302,13 @@ constexpr int DOWN_ROWS = 4;
 
 #if defined(MAYA_USE_HIP)
 template<int TD, int NR = DOWN_ROWS, bool LUT = false, bool GLOBAL = false, bool DIRECT = false, bool WIDE = false,
-         bool MULTI = false>
+         bool MULTI = false, int PF = 0, int S = 1, bool TVEC = false, int MINB = 1, bool SER = false>
+#define MOE_DOWN_LB __launch_bounds__(256, MINB)   // A687 (A464): MINB drives the VGPR budget
 #else
 template<int TD>
+#define MOE_DOWN_LB __launch_bounds__(256)
 #endif
-__global__ void __launch_bounds__(256) moe_down_kernel(MoeDev d, int k, int n_embd, int n_ff, size_t down_off,
+__global__ void MOE_DOWN_LB moe_down_kernel(MoeDev d, int k, int n_embd, int n_ff, size_t down_off,
                                                        const block_q8_1* __restrict__ hq,
                                                        const float* __restrict__ sh_out, float* __restrict__ out) {
     if (d.skip != nullptr && *d.skip) return;
@@ -4989,33 +6346,61 @@ __global__ void __launch_bounds__(256) moe_down_kernel(MoeDev d, int k, int n_em
     if constexpr (LUT && !DIRECT) load_signs<TD>(s_sign);
     if constexpr (!GLOBAL)
 #endif
-    load_tab<TD>(s_tab);
+    if constexpr (TVEC) load_tab_v<TD>(s_tab); else load_tab<TD>(s_tab);
     if (threadIdx.x < 8) {
         s_ptr[threadIdx.x] = (int) threadIdx.x < k ? d.plan_ptr[threadIdx.x] : 0ull;
         s_w[threadIdx.x] = (int) threadIdx.x < k ? d.plan_w[threadIdx.x] : 0.0f;
     }
     __syncthreads();
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
-    const int r0 = rb0 * NR;
+    // A288 (from A270, arm B): S row slots per expert.  S == 1 is the reference mapping (warp == expert, so at
+    // k < 8 the warps above k sit at the barrier); S == 2 gives each expert two row slots, so at the TP3 width
+    // (k = 3) six of eight warps carry memory parallelism instead of three, and the grid halves
+    // (n_embd/(NR*S)).  The rows and the expert order of the combine are untouched -> same arithmetic.
+    const int ex = (S == 1) ? warp : warp / S;
+    const int slot = (S == 1) ? 0 : warp - ex * S;
+    const int r0 = rb0 * (NR * S) + slot * NR;
     const size_t drb = rbytes<TD>(n_ff);
     {
         float s[NR];
-        if (warp < k && s_ptr[warp] != 0ull) {
-            const uint8_t* rows[NR];
-#pragma unroll
-            for (int j = 0; j < NR; ++j) rows[j] = (const uint8_t*) s_ptr[warp] + down_off + (size_t) (r0 + j) * drb;
+        if (ex < k && s_ptr[ex] != 0ull) {
             const uint32_t* tab = s_tab;
 #if defined(MAYA_USE_HIP)
             if constexpr (GLOBAL) tab = TD == 16 ? (const uint32_t*) iq2xxs_grid :
                                         TD == 18 ? (const uint32_t*) iq3xxs_grid : (const uint32_t*) iq2s_grid;
+            if constexpr (!LUT && TD == 18) {
+                // A692 VarD: base + r*drb eliminates rows[4] (8 VGPRs: 44->35), bit-exact with rows_dot<18>
+                const uint8_t* base = (const uint8_t*) s_ptr[ex] + down_off + (size_t) r0 * drb;
+                const block_q8_1* x = hq + (size_t) ex * (n_ff / 32);
+                const int nb = n_ff / F<18>::qk;
+                float acc[NR];
+#pragma unroll
+                for (int r = 0; r < NR; ++r) acc[r] = 0.0f;
+                for (int kk = lane; kk < nb * F<18>::ipb; kk += 32) {
+                    const int kbx = kk / F<18>::ipb, ki = kk % F<18>::ipb, iqs = F<18>::step * ki;
+                    const XV xv = load_xv(x + kbx * (F<18>::qk / 32) + ki);
+#pragma unroll 1
+                    for (int r = 0; r < NR; ++r) acc[r] += dw<18>(base + (size_t) r * drb, kbx, iqs, xv, tab);
+                }
+#pragma unroll
+                for (int r = 0; r < NR; ++r) s[r] = warp_sum(acc[r]);
+            } else {
+#endif
+            const uint8_t* rows[NR];
+#pragma unroll
+            for (int j = 0; j < NR; ++j) rows[j] = (const uint8_t*) s_ptr[ex] + down_off + (size_t) (r0 + j) * drb;
+#if defined(MAYA_USE_HIP)
             if constexpr (LUT) {
-                rows_dot_rdna<TD, NR>(rows, hq + (size_t) warp * (n_ff / 32), n_ff, lane, tab, s_sign, s, DIRECT, WIDE);
+                rows_dot_rdna<TD, NR>(rows, hq + (size_t) ex * (n_ff / 32), n_ff, lane, tab, s_sign, s, DIRECT, WIDE);
             } else
 #endif
 #if GLMF_SM60
-            if constexpr (sm60_sign_on<TD>) rows_dot<TD, NR, true>(rows, hq + (size_t) warp * (n_ff / 32), n_ff, lane, tab, s, s_sg); else
+            if constexpr (sm60_sign_on<TD>) rows_dot<TD, NR, true>(rows, hq + (size_t) ex * (n_ff / 32), n_ff, lane, tab, s, s_sg); else
 #endif
-            rows_dot<TD, NR>(rows, hq + (size_t) warp * (n_ff / 32), n_ff, lane, tab, s);
+            rows_dot<TD, NR, false, PF, SER>(rows, hq + (size_t) ex * (n_ff / 32), n_ff, lane, tab, s);
+#if defined(MAYA_USE_HIP)
+            }
+#endif
         } else {
 #pragma unroll
             for (int j = 0; j < NR; ++j) s[j] = 0.0f;
@@ -5025,14 +6410,16 @@ __global__ void __launch_bounds__(256) moe_down_kernel(MoeDev d, int k, int n_em
             for (int j = 0; j < NR; ++j) s_part[warp][j] = s[j];
     }
     __syncthreads();
-    if (threadIdx.x < NR) {
-        const int j = threadIdx.x, r = r0 + j;
+    if (threadIdx.x < NR * S) {
+        const int j = threadIdx.x % NR, sl = threadIdx.x / NR, r = rb0 * (NR * S) + threadIdx.x;
         float m = 0.0f;
-        for (int i = 0; i < k; ++i) m += s_w[i] * s_part[i][j];
+        for (int i = 0; i < k; ++i) m += s_w[i] * s_part[i * S + sl][j];
         if (*d.cpu_flag) m += d.cpu_part[r];
         out[r] = m + (sh_out != nullptr ? sh_out[r] : 0.0f);
     }
 }
+
+#undef MOE_DOWN_LB
 
 #if defined(MAYA_USE_HIP)
 // ---------------------------------------------------------------- a verify window's SHARED experts, unpacked once
@@ -6127,35 +7514,42 @@ bool mv(const MvJob* jobs, int n, cudaStream_t s) {
         // Q5_K (13) too: DecW<13> (glmd_mv_ext.cuh, included above) is dot_q5_K split in two, bit for bit, so each
         // (row, column) sum stays the column kernel's - GLM-5.3's attn_output / q_a / shared gate+up / dense gate+up
         for (const int T : {8, 12, 13, 14, (int) kTypeBF16}) {
-            MvBatch b{};
-            b.skip = g_skip;
-            int acc = 0, m = 0, nc = 1;
+            int nc = 1;
             const bool use_mma = T == 8 && mma;
             for (int i = 0; i < n; ++i)
                 if (!done[i] && jobs[i].type == T && jobs[i].ncol > 1) nc = std::max(nc, jobs[i].ncol);
             const int nc_t = nc <= 2 ? 2 : nc <= 4 ? 4 : nc <= 8 ? 8 : 16;   // mvc_launch's instantiation
-            const int per = T == kTypeBF16 ? MV_ROWS : use_mma ? 16 : MV_ROWS * mvc_rows(T, nc_t);   // rows a block
-            for (int i = 0; i < n; ++i)
-                if (!done[i] && jobs[i].type == T && jobs[i].ncol > 1) {
+            // A565: one batch per row class, because `per` (rows a block) and the kernel's R are one number.  With
+            // MAYA_GLM_MV_ROWS_FORM unset every job of a type falls into the class its mvc_rows() names - i.e. one
+            // class, one launch, exactly the arm before.
+            for (const int rr : {1, 2, 4}) {
+                MvBatch b{};
+                b.skip = g_skip;
+                int acc = 0, m = 0;
+                const int per = T == kTypeBF16 ? MV_ROWS : use_mma ? 16 : MV_ROWS * rr;   // rows a block
+                for (int i = 0; i < n; ++i) {
+                    if (done[i] || jobs[i].type != T || jobs[i].ncol <= 1) continue;
+                    if (T != kTypeBF16 && !use_mma && mvc_rows_sel(T, nc_t, jobs[i].n_out) != rr) continue;
                     b.j[m] = jobs[i];
                     acc += (jobs[i].n_out + per - 1) / per;
                     b.blk_end[m++] = acc;
                     done[i] = true;
                 }
-            if (m == 0) continue;
-            b.n = m;
-            if (use_mma)
-                mvc_mma_q8_0<<<acc, MMA_W * 32, 0, s>>>(b);
-            else if (T == 8)
-                mvc_launch<8>(b, acc, nc, s);
-            else if (T == 12)
-                mvc_launch<12>(b, acc, nc, s);
-            else if (T == 13)
-                mvc_launch<13>(b, acc, nc, s);
-            else if (T == 14)
-                mvc_launch<14>(b, acc, nc, s);
-            else
-                mvc_kernel_bf16<<<acc, 256, (size_t) nc * MVC_FTILE * sizeof(float), s>>>(b);
+                if (m == 0) continue;
+                b.n = m;
+                if (use_mma)
+                    mvc_mma_q8_0<<<acc, MMA_W * 32, 0, s>>>(b);
+                else if (T == 8)
+                    mvc_launch_r<8>(b, acc, nc, rr, s);
+                else if (T == 12)
+                    mvc_launch_r<12>(b, acc, nc, rr, s);
+                else if (T == 13)
+                    mvc_launch_r<13>(b, acc, nc, rr, s);
+                else if (T == 14)
+                    mvc_launch_r<14>(b, acc, nc, rr, s);
+                else
+                    mvc_kernel_bf16<<<acc, 256, (size_t) nc * MVC_FTILE * sizeof(float), s>>>(b);
+            }
         }
     }
     // several columns the tiled kernels left (another type, or MAYA_GLM_MV_TILED=0): the column kernels
@@ -6195,6 +7589,23 @@ bool mv(const MvJob* jobs, int n, cudaStream_t s) {
             b.n = m;
             mv_kernel_cols<<<acc, 256, 0, s>>>(b);
         }
+    }
+    // A171 (A151-h): the router_shexp batch in ONE launch (F32 router + the two Q6_K shared experts)
+    if (varc::a171_mix_ok(jobs, n, typed)) {
+        MvBatch mb{};
+        mb.skip = g_skip;
+        int a = 0, mm = 0;
+        for (int i = 0; i < n; ++i) {
+            mb.j[mm] = jobs[i];
+            a += (jobs[i].n_out + MV_ROWS - 1) / MV_ROWS;
+            mb.blk_end[mm++] = a;
+            done[i] = true;
+        }
+        mb.n = mm;
+        int nf = 0, nq = 0, rq = 0;
+        for (int i = 0; i < n; ++i) (jobs[i].type == 14 ? (++nq, rq += jobs[i].n_out) : ++nf);
+        varc::note_a171_mix(nf, nq, rq);
+        varc::mv_shexp_mix<<<a, 256, 0, s>>>(mb);
     }
     // one column
     if (typed) {
@@ -6238,7 +7649,37 @@ bool mv(const MvJob* jobs, int n, cudaStream_t s) {
             }
 #endif
             switch (T) {
-                case 14: mv_kernel_t<14><<<acc, 256, 0, s>>>(b); break;
+                case 14:
+                    // A094 diagnosis (MAYA_GLM_DBG_MV=1): which q6_K one-column batches does the window really
+                    // launch?  The first three are printed with n_in/n_out per job - the form gate must be checked
+                    // against these numbers, not against the micro bench's shape label.
+                    if (std::getenv("MAYA_GLM_DBG_MV") != nullptr) {
+                        static std::atomic<int> shown{0};
+                        if (shown.fetch_add(1) < 3) {
+                            std::fprintf(stderr, "A094 mvdbg: q6_K one-column batch n=%d:", m);
+                            for (int i = 0; i < m; ++i)
+                                std::fprintf(stderr, " [job %d n_in=%d n_out=%d ncol=%d]", i, b.j[i].n_in,
+                                             b.j[i].n_out, b.j[i].ncol);
+                            std::fprintf(stderr, "\n");
+                        }
+                    }
+                    if (dense_gu_a4_on() && a084_form_ok(b)) {
+                        note_dense_gu_a4();
+                        int a4 = 0;                       // the grid of the 4-rows-a-block arm, per job
+                        for (int i = 0; i < m; ++i) {
+                            a4 += (b.j[i].n_out + 3) / 4;
+                            b.blk_end[i] = a4;
+                        }
+                        mv_a4_q6<<<a4, 128, 0, s>>>(b);
+                    } else if (gld_mv_lds_act()) {
+                        // A430: 512 blocks lands in the dispatch-stall band; one spare block exits through
+                        // the dead-warp guard (`live = row < J.n_out`), so the values do not change.
+                        static const bool a430_mv_on = a430_band_flag("MAYA_GLM_A430_MV");
+                        note_gld_varc();
+                        varc::mv_c14<<<a430_nudge_blocks(acc, a430_mv_on), 256, 0, s>>>(b);
+                    }
+                    else mv_kernel_t<14><<<acc, 256, 0, s>>>(b);
+                    break;
                 case 8: mv_kernel_t<8><<<acc, 256, 0, s>>>(b); break;
                 case 12: mv_kernel_t<12><<<acc, 256, 0, s>>>(b); break;
                 case 13: mv_kernel_t<13><<<acc, 256, 0, s>>>(b); break;
@@ -6437,9 +7878,55 @@ void hc_rows(const HcArgs* a, int n, cudaStream_t s) {
 
 void hc(const HcArgs& a, cudaStream_t s) {
     const int mode = hc_mode(a);
+    static const bool probe_on = getenv("MAYA_GLM_HC_PROBE") != nullptr;
+    static bool said = false;
+    if (!said) {
+        said = true;
+        std::fprintf(stderr, "A129 r2: hc mode %d, probe %d, n_embd %d\n", mode, (int) probe_on, a.n_embd);
+    }
     if (mode == 3) {
         hc3_kernel<<<a.n_embd / HC2_EB, HC_THREADS, 0, s>>>(a);
         launch_check("hc3");
+        // A129 Runde 2, PROBE (MAYA_GLM_HC_PROBE=1): one further, identical launch whose outputs go to
+        // scratch - the same reads (w_fn, R_old, comb_in, norm_w), the same arithmetic, the same two grid
+        // barriers, the writes thrown away.  The difference to the reference arm is one hc3 launch's
+        // marginal cost at the pillar: kernel time against launch/gap time, with the model untouched.
+        {
+            static const bool probe = getenv("MAYA_GLM_HC_PROBE") != nullptr;
+            if (probe) {
+                static float* pbuf[16] = {};
+                int dev = 0;
+                cudaGetDevice(&dev);
+                const int nb = a.n_embd / HC2_EB;
+                if (dev >= 0 && dev < 16 && pbuf[dev] == nullptr) {
+                    const size_t nfl = (size_t) 10 * a.n_embd + 32 * (size_t) nb + 64;
+                    if (cudaMalloc(&pbuf[dev], nfl * sizeof(float)) != cudaSuccess) {
+                        cudaGetLastError();
+                        pbuf[dev] = (float*) 1;
+                    } else if (cudaMemset(pbuf[dev], 0, nfl * sizeof(float)) != cudaSuccess) {
+                        cudaGetLastError();
+                    }
+                }
+                if (dev >= 0 && dev < 16 && pbuf[dev] != nullptr && pbuf[dev] != (float*) 1) {
+                    HcArgs p = a;
+                    float* b0 = pbuf[dev];                  // R_new: 4 * n_embd
+                    float* b1 = b0 + 4 * a.n_embd;          // x
+                    float* b2 = b1 + a.n_embd;              // xq (q8_1: n_embd / 32 blocks)
+                    float* b3 = b2 + a.n_embd;              // part: 25 * nb + nb
+                    float* b4 = b3 + 32 * nb;               // counter, pre, post, comb
+                    p.R_new = b0;
+                    p.x = b1;
+                    p.xq = (void*) b2;
+                    p.part = b3;
+                    p.counter = (unsigned int*) b4;
+                    p.pre = b4 + 8;
+                    p.post = b4 + 12;
+                    p.comb = b4 + 16;
+                    hc3_kernel<<<nb, HC_THREADS, 0, s>>>(p);
+                    launch_check("hc3_probe");
+                }
+            }
+        }
         return;
     }
     if (mode == 2 && a.n_embd % HC2_EB == 0) {
@@ -6476,8 +7963,30 @@ void embed_streams(const float* emb, float* R, int n_embd, cudaStream_t s) {
     launch_check("embed_streams");
 }
 
+// MAYA_GLM_KDA_PREP_A=1 (A057): kda_prep's gate half runs as kda_prep_block_a - the row loads leave before the
+// staging barrier and one row ahead of the reduce (A016 variant a) - instead of kda_prep_block.  Read once, at the
+// first KDA call; default off.  head_dim 128 only, any other shape keeps the reference kernel.  Independent of
+// MAYA_GLM_MLA_DOT2 (A049) and MAYA_GLM_HEADWISE_P2 (A054): these switches share no code path.
+static bool kda_prep_a_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("MAYA_GLM_KDA_PREP_A");
+        const bool r = v != nullptr && std::atoi(v) != 0;
+        if (r) std::fprintf(stderr, "glm_fast kda: MAYA_GLM_KDA_PREP_A=1 - kda_prep gate rows with load overlap (A057)\n");
+        return r;
+    }();
+    return on;
+}
+
 void kda_prep(const KdaPrepArgs& a, cudaStream_t s) {
-    kda_prep_kernel<<<dim3(a.n_head, 11), 128, 0, s>>>(a);   // 3 conv roles + 2 x 4 gate quarters
+    const int ad = a.head_dim == 128 ? kda_a_depth() : 0;
+    if (ad != 0) {
+        note_kda_an(ad);
+        if (ad == 4) kda_prep_a4_kernel<<<dim3(a.n_head, 11), 128, 0, s>>>(a);
+        else kda_prep_a2_kernel<<<dim3(a.n_head, 11), 128, 0, s>>>(a);
+    } else if (kda_prep_a_on() && a.head_dim == 128)
+        kda_prep_a_kernel<<<dim3(a.n_head, 11), 128, 0, s>>>(a);
+    else
+        kda_prep_kernel<<<dim3(a.n_head, 11), 128, 0, s>>>(a);   // 3 conv roles + 2 x 4 gate quarters
     launch_check("kda_prep");
 }
 
@@ -6508,7 +8017,15 @@ void kda_layers(const KdaPrepArgs* prep, const KdaRecArgs* rec, int n, float eps
         rb.a[i] = rec[i];
     }
     rb.eps = eps;
-    kda_prep_layers_kernel<<<dim3(prep[0].n_head, 11, n), 128, 0, s>>>(pb);
+    const int ad = prep[0].head_dim == 128 ? kda_a_depth() : 0;
+    if (ad != 0) {
+        note_kda_an(ad);
+        if (ad == 4) kda_prep_a4_layers_kernel<<<dim3(prep[0].n_head, 11, n), 128, 0, s>>>(pb);
+        else kda_prep_a2_layers_kernel<<<dim3(prep[0].n_head, 11, n), 128, 0, s>>>(pb);
+    } else if (kda_prep_a_on())
+        kda_prep_a_layers_kernel<<<dim3(prep[0].n_head, 11, n), 128, 0, s>>>(pb);
+    else
+        kda_prep_layers_kernel<<<dim3(prep[0].n_head, 11, n), 128, 0, s>>>(pb);
     kda_rec_layers_kernel<<<dim3(prep[0].n_head, n), 256, 0, s>>>(rb);
     launch_check("kda_layers");
 }
@@ -6615,6 +8132,8 @@ T env_shape(const char* name) {
 }
 // the bench's override (written before the flag, read after it; the bench is one thread)
 std::atomic<int> g_dsa2_set{0}, g_mla2_set{0};
+std::atomic<int> g_sel2_set{0};   // A718: the split radix select
+int g_sel2_bench = 1;   // A718: 1 the split select, 2 its radix passes only, 3 its final block only
 DsaScore2 g_dsa2_bench;
 MlaAttn2 g_mla2_bench;
 DsaScore2 dsa2_shape() {
@@ -6691,8 +8210,66 @@ void dsa_score_rows(const DsaScoreRows& a, int n, int key_dim, int idx_heads, cu
     launch_check("dsa_score_rows");
 }
 
+static SelScratch* sel_scratch(int dev) {
+    static SelScratch* p[16] = {};
+    static int bad[16] = {};
+    if (dev < 0 || dev >= 16) dev = 0;
+    if (p[dev] == nullptr && bad[dev] == 0) {
+        SelScratch* q = nullptr;
+        if (cudaMalloc(&q, sizeof(SelScratch)) == cudaSuccess && cudaMemsetAsync(q, 0, sizeof(SelScratch)) == cudaSuccess)
+            p[dev] = q;
+        else {
+            bad[dev] = 1;
+            cudaGetLastError();
+        }
+    }
+    return p[dev];
+}
+
+// A718: the split select's switches (read once; the bench overrides them through hip_expert_bench)
+int dsa_select2_mode() {   // 0 off, 1 the split select, 2 its radix passes only, 3 its final block only
+    static const int env = [] {
+        const char* v = std::getenv("MAYA_GLM_DSA_SELECT2");
+        const int r = v != nullptr ? std::atoi(v) : 0;
+        if (r > 0) std::fprintf(stderr, "glm_fast dsa_select: MAYA_GLM_DSA_SELECT2=%d - the split radix select\n", r);
+        return r >= 0 && r <= 3 ? r : 0;
+    }();
+    return g_sel2_set.load(std::memory_order_acquire) ? g_sel2_bench : env;
+}
+int dsa_select2_bpc() {
+    static const int n = [] {
+        const char* v = std::getenv("MAYA_GLM_DSA_SELECT2_BPC");
+        const int r = v != nullptr ? std::atoi(v) : 0;
+        return r > 0 && r <= 16 ? r : 2;
+    }();
+    return n;
+}
+
 void dsa_select(const float* score, int n_vis, int kpool, int top_pools, int n_sel, int pos, int* cells,
                 cudaStream_t s) {
+    // A718: MAYA_GLM_DSA_SELECT2=1 splits the four radix passes over the card's CUs for n_vis >= 4096 (below that
+    // the reference's one block is cheaper than the launches); the cells are the reference's bits.
+    const int mode = dsa_select2_mode();
+    if (n_vis >= 4096 && mode > 0) {
+        int dev = 0;
+        cudaGetDevice(&dev);
+        SelScratch* sc = sel_scratch(dev);
+        if (sc != nullptr) {
+            const int top = std::min(top_pools, n_vis);
+            const int nb = std::max(1, std::min(dsa_select2_bpc() * multiprocessors(dev), (n_vis + 511) / 512));
+            if (mode != 3) {   // (mode 2/3: the two halves alone, for the split's own cost accounting)
+                sel_hist_kernel<<<nb, 256, 0, s>>>(score, n_vis, nullptr, 0u, 0u, top, sc->hist[0], sc->hist[1],
+                                                   sc->pre[1], sc->cut, &sc->counter, 24);
+                for (int p = 1; p < 4; ++p)
+                    sel_hist_kernel<<<nb, 256, 0, s>>>(score, n_vis, sc->pre[p & 1], 0u, 0u, 0, sc->hist[p & 1],
+                                                       sc->hist[(p + 1) & 1], sc->pre[(p + 1) & 1], sc->cut,
+                                                       &sc->counter, 24 - 8 * p);
+            }
+            if (mode != 2) sel_final_kernel<<<1, 1024, 0, s>>>(score, n_vis, kpool, top, n_sel, pos, cells, sc);
+            launch_check("dsa_select2");
+            return;
+        }
+    }
     dsa_select_kernel<<<1, 1024, 0, s>>>(score, n_vis, kpool, top_pools, n_sel, pos, cells);
     launch_check("dsa_select");
 }
@@ -6724,6 +8301,32 @@ void dsa_select_all(int n_vis, int kpool, int n_sel, int pos, int* cells, cudaSt
     launch_check("dsa_select_all");
 }
 
+// MAYA_GLM_MLA_DOT2=1: the split attention's arm 4 (mla_split_dot2_kernel, A048) instead of mla_split_kernel; unset
+// or 0 keeps the original kernels, which stay the reference for every A/B.  Read once, at the first attention call.
+static bool mla_dot2_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("MAYA_GLM_MLA_DOT2");
+        const bool r = v != nullptr && std::atoi(v) != 0;
+        if (r) std::fprintf(stderr, "glm_fast mla: MAYA_GLM_MLA_DOT2=1 - dot2 scores + 8-column PV (arm 4)\n");
+        return r;
+    }();
+    return on;
+}
+
+// MAYA_GLM_HEADWISE_P2=1 (A054): the MLA absorbed projections' head-wise GEMV runs as headwise_gemv_p2_kernel
+// (k-loop outside the row loop, one activation pair per trip for all four rows, two rows per drain) instead of
+// headwise_gemv_kernel.  Independent of MAYA_GLM_MLA_DOT2 (A049): both switches may be set in any combination.
+// Read once, at the first MLA call.
+static bool headwise_p2_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("MAYA_GLM_HEADWISE_P2");
+        const bool r = v != nullptr && std::atoi(v) != 0;
+        if (r) std::fprintf(stderr, "glm_fast mla: MAYA_GLM_HEADWISE_P2=1 - headwise GEMV p2 (A054)\n");
+        return r;
+    }();
+    return on;
+}
+
 // the split attention of one token: q_abs (n_head x kv_lora) over its selected cells -> ctx; false when the split
 // kernels are not available on this device (mla() then runs its one-kernel form)
 static bool mla_split_attend(const float* q_abs, const uint16_t* lat, const int* cells, int n_sel, int n_head,
@@ -6746,6 +8349,12 @@ __global__ void warp_reduce_check_kernel(const float* __restrict__ in, float* su
 }
 }  // namespace
 namespace hip_expert_bench {
+bool dsa_select_config(int on) {
+    g_sel2_bench = on;
+    g_sel2_set.store(1, std::memory_order_release);
+    return true;
+}
+
 bool dsa_score_config(const char* label) {
     if (label == nullptr) {
         g_dsa2_set.store(0, std::memory_order_release);
@@ -6811,15 +8420,18 @@ void mla_out(const float* ctx, int64_t ctx_stride, const uint16_t* wv_b, int n_h
 static float* mla_part(int dev, int n_head, int kv_lora, int chunks, int* cap) {
     static float* part[16] = {};
     static int part_chunks[16] = {};
-    if (part_chunks[dev] < chunks) {
+    static int part_heads[16] = {};   // A062: the buffer is sized for the head count it was made with
+    if (part_chunks[dev] < chunks || part_heads[dev] < n_head) {
         if (part[dev]) cudaFree(part[dev]);
         const int want = std::max(chunks, 80);
         if (cudaMalloc(&part[dev], (size_t) want * n_head * (kv_lora + 2) * sizeof(float)) != cudaSuccess) {
             cudaGetLastError();
             part[dev] = nullptr;
             part_chunks[dev] = 0;
+            part_heads[dev] = 0;
         } else {
             part_chunks[dev] = want;
+            part_heads[dev] = n_head;
         }
     }
     *cap = part_chunks[dev];
@@ -6936,6 +8548,51 @@ static bool mla_split_attend(const float* q_abs, const uint16_t* lat, const int*
     float* part = split_ok[dev] && kv_lora <= 512 && n_head <= 128 && getenv("MAYA_GLM_MLA_ATTN1") == nullptr
                       ? mla_part(dev, n_head, kv_lora, n_chunks, &cap)
                       : nullptr;
+    // A014: the D=4 staging copy needs the same dynamic shared memory; ask for it once, fall back if refused
+    static int attr_smem_d4[16] = {};
+    static bool d4_ok[16] = {true, true, true, true, true, true, true, true,
+                             true, true, true, true, true, true, true, true};
+    const bool d4 = mla_d4_on();
+    if (d4 && d4_ok[dev] && attr_smem_d4[dev] < (int) smem) {
+        if (cudaFuncSetAttribute(mla_split_a4_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem) ==
+            cudaSuccess) {
+            attr_smem_d4[dev] = (int) smem;
+        } else {
+            cudaGetLastError();
+            d4_ok[dev] = false;
+            std::fprintf(stderr, "glm_fast mla: the D=4 split kernel cannot get %zu bytes of shared memory - "
+                                 "mla_split_kernel instead\n", smem);
+        }
+    }
+    // arm 4 (MAYA_GLM_MLA_DOT2=1): mla_split_dot2_kernel needs the decode path's kv_lora 512 (16 halves a lane x 32
+    // lanes) and the same dynamic shared memory as mla_split_kernel; anything else keeps the original kernel
+    const bool dot2 = kv_lora == MLA_KV && mla_dot2_on();
+    // A055 trace (MAYA_GLM_MLA_TRACE=1): the arguments the decode path really passes, the first calls only
+    if (std::getenv("MAYA_GLM_MLA_TRACE") != nullptr) {
+        static int nr_traced = 0;
+        if (nr_traced < 12) {
+            ++nr_traced;
+            std::fprintf(stderr, "A055 trace #%d dev=%d n_sel=%d n_head=%d qk_nope=%d kv_lora=%d q8=%d n_chunks=%d "
+                                 "cap=%d part=%s dot2=%d attn1=%s\n",
+                         nr_traced, dev, n_sel, n_head, qk_nope, kv_lora, (int) lat_q8, n_chunks, cap,
+                         part != nullptr ? "yes" : "null", (int) dot2,
+                         std::getenv("MAYA_GLM_MLA_ATTN1") != nullptr ? "set" : "unset");
+        }
+    }
+    static int attr_smem2[16] = {};
+    static bool dot2_ok[16] = {true, true, true, true, true, true, true, true,
+                               true, true, true, true, true, true, true, true};
+    if (dot2 && dot2_ok[dev] && attr_smem2[dev] < (int) smem) {
+        if (cudaFuncSetAttribute(mla_split_dot2_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem) ==
+            cudaSuccess) {
+            attr_smem2[dev] = (int) smem;
+        } else {
+            cudaGetLastError();
+            dot2_ok[dev] = false;
+            std::fprintf(stderr, "glm_fast mla: the dot2 split kernel cannot get %zu bytes of shared memory - "
+                                 "mla_split_kernel instead\n", smem);
+        }
+    }
     // the take-two kernels on the decode's token path only (and under the bench's override), as dsa_score
     const bool path = token || g_mla2_set.load(std::memory_order_acquire);
     const MlaAttn2 t2 = path ? mla2_shape() : MlaAttn2{};
@@ -6956,8 +8613,46 @@ static bool mla_split_attend(const float* q_abs, const uint16_t* lat, const int*
         else
             mla_combine_kernel<<<n_head, 256, 0, s>>>(part, n_chunks, n_head, kv_lora, ctx);
     } else if (part != nullptr && cap >= n_chunks) {
-        mla_split_kernel<<<dim3(n_chunks, (n_head + MLA_HPB - 1) / MLA_HPB), 256, smem, s>>>(
-            q_abs, lat, cells, n_sel, n_head, qk_nope, kv_lora, part, lat_q8);
+        const dim3 grid(n_chunks, (n_head + MLA_HPB - 1) / MLA_HPB);
+        if (dot2 && dot2_ok[dev])
+            mla_split_dot2_kernel<<<grid, 256, smem, s>>>(q_abs, lat, cells, n_sel, n_head, qk_nope, kv_lora, part,
+                                                          lat_q8);
+        else if (d4 && d4_ok[dev]) {
+            note_mla_d4();
+            mla_split_a4_kernel<<<grid, 256, smem, s>>>(q_abs, lat, cells, n_sel, n_head, qk_nope, kv_lora, part,
+                                                        lat_q8);
+        } else {
+            static const bool vopt_env = []() {
+                const char* v = std::getenv("MAYA_GLM_MLA_VOPT");
+                return v == nullptr || (v[0] != '0');
+            }();
+            static int attr_smem_vopt[16] = {};
+            static bool vopt_ok[16] = {true, true, true, true, true, true, true, true,
+                                       true, true, true, true, true, true, true, true};
+            const bool use_vopt = vopt_env && kv_lora == 512 && vopt_ok[dev];
+            if (use_vopt && attr_smem_vopt[dev] < (int) smem) {
+                if (cudaFuncSetAttribute(mla_split_vopt_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                         (int) smem) == cudaSuccess) {
+                    attr_smem_vopt[dev] = (int) smem;
+                } else {
+                    cudaGetLastError();
+                    vopt_ok[dev] = false;
+                }
+            }
+            if (use_vopt && vopt_ok[dev]) {
+                static bool vopt_traced[16] = {};
+                if (!vopt_traced[dev] && std::getenv("MAYA_GLM_MLA_VOPT_TRACE") != nullptr) {
+                    vopt_traced[dev] = true;
+                    std::fprintf(stderr, "[A693] mla_split_vopt_kernel dev=%d n_sel=%d kv_lora=%d q8=%d\n",
+                                 dev, n_sel, kv_lora, (int) lat_q8);
+                }
+                mla_split_vopt_kernel<<<grid, 256, smem, s>>>(q_abs, lat, cells, n_sel, n_head, qk_nope, kv_lora, part,
+                                                              lat_q8);
+            } else {
+                mla_split_kernel<<<grid, 256, smem, s>>>(q_abs, lat, cells, n_sel, n_head, qk_nope, kv_lora, part,
+                                                         lat_q8);
+            }
+        }
         mla_combine_kernel<<<n_head, 256, 0, s>>>(part, n_chunks, n_head, kv_lora, ctx);
     } else {
         mla_attn_kernel<<<n_head, 256, ((size_t) kv_lora + n_sel) * sizeof(float), s>>>(q_abs, lat, cells, n_sel,
@@ -6997,15 +8692,103 @@ void mla(const float* q, const uint16_t* wk_b, const uint16_t* wv_b, const uint1
     }
     float* q_abs = scratch[dev];
     float* ctx = q_abs + (size_t) n_head * kv_lora;
-    headwise_gemv_kernel<<<n_head * kv_lora / 32, 256, 0, s>>>(wk_b, q, kv_lora, qk_nope, q_abs, nullptr);
-    mark("mla_q_abs");
-    // the split attention: chunks of MLA_CHUNK cells, partials per (chunk, head), then the merge (mla_split_attend)
-    mla_split_attend(q_abs, lat, cells, n_sel, n_head, qk_nope, kv_lora, ctx, s, lat_q8, token);
-    mark("mla_attend");
-    headwise_gemv_kernel<<<n_head * v_head / 32, 256, 0, s>>>(wv_b, ctx, v_head, kv_lora, nullptr,
-                                                              (block_q8_1*) out_q8_1);
+    const bool hw_p2 = headwise_p2_on();
+    // A062: MAYA_GLM_ATTN_HEADSPLIT=<n> - the heads in slices of n (0/unset: today's single pass over
+    // all n_head), each slice a head window [h0, h0+nh) of its own.  The path is head-major (h is
+    // blockIdx.x of the GEMVs and blockIdx.y * MLA_HPB of the split attention), so a window is a
+    // pointer offset plus a grid size: no arithmetic changes, and a slice never straddles heads
+    // (kv_lora and v_head are multiples of 32; the split kernel guards nh with min(MLA_HPB, n_head-h0)).
+    // MAYA_GLM_ATTN_HEADOFF=<h0> runs that one window only - a card's share in Stufe 1b.  Both read
+    // once; with the split off the loop runs exactly the single pass it replaced.
+    static const int hs_split = [] { const char* v = getenv("MAYA_GLM_ATTN_HEADSPLIT"); return v != nullptr ? std::atoi(v) : 0; }();
+    static const int hs_off = [] { const char* v = getenv("MAYA_GLM_ATTN_HEADOFF"); return v != nullptr ? std::atoi(v) : 0; }();
+    // one pass over the head window [h0, h0+nh) - the three launches, head-major, pointer offsets only
+    const auto pass = [&](int h0, int nh) {
+        const float* q_h = q + (size_t) qk_nope * h0;
+        const uint16_t* wk_h = wk_b + (size_t) qk_nope * kv_lora * h0;
+        const uint16_t* wv_h = wv_b + (size_t) kv_lora * v_head * h0;
+        float* qa_h = q_abs + (size_t) kv_lora * h0;
+        float* cx_h = ctx + (size_t) kv_lora * h0;
+        block_q8_1* out_h = (block_q8_1*) out_q8_1 + (size_t) v_head * h0 / 32;
+        static const bool a430_hw_on = a430_band_flag("MAYA_GLM_A430_HW");
+        if (hw_p2)
+            headwise_gemv_p2_kernel<<<a430_nudge_blocks(nh * kv_lora / 32, a430_hw_on), 256, 0, s>>>(wk_h, q_h, kv_lora, qk_nope, qa_h, nullptr, nh * kv_lora);
+        else
+            headwise_gemv_kernel<<<nh * kv_lora / 32, 256, 0, s>>>(wk_h, q_h, kv_lora, qk_nope, qa_h, nullptr);
+        // the split attention: chunks of MLA_CHUNK cells, partials per (chunk, head), then the merge (mla_split_attend)
+        mla_split_attend(qa_h, lat, cells, n_sel, nh, qk_nope, kv_lora, cx_h, s, lat_q8, token);
+        if (hw_p2)
+            headwise_gemv_p2_kernel<<<a430_nudge_blocks(nh * v_head / 32, a430_hw_on), 256, 0, s>>>(wv_h, cx_h, v_head, kv_lora, nullptr, out_h, nh * v_head);
+        else
+            headwise_gemv_kernel<<<nh * v_head / 32, 256, 0, s>>>(wv_h, cx_h, v_head, kv_lora, nullptr, out_h);
+    };
+    const int per = (hs_split > 0 && hs_split < n_head) ? hs_split : n_head;   // heads per pass
+    const int first = (hs_off > 0 && hs_off < n_head) ? hs_off : 0;            // first pass's head
+    for (int h0 = first; h0 < n_head; h0 += per) {
+        pass(h0, std::min(per, n_head - h0));
+        mark("mla_q_abs");
+        mark("mla_attend");
+    }
     launch_check("mla2");
     mark("mla_out");
+    // A062 self-test (MAYA_GLM_ATTN_HEADSELFTEST=1, the first two calls per process): the whole range in
+    // ONE pass, then the same heads in three windows - the same input, the same weights, so anything but
+    // an exact match is the window arithmetic.  ctx (f32) and the q8 output are compared elementwise.
+    // This is the gate the engine's own answers cannot give: they are state-dependent (same process,
+    // same prompt, same seed -> different tokens), so a token-level comparison separates nothing.
+    static const int st_on = getenv("MAYA_GLM_ATTN_HEADSELFTEST") != nullptr;
+    static int st_calls = 0;
+    if (st_on && st_calls < 2 && n_sel >= 1900 && n_head >= 3 && kv_lora % 32 == 0 && v_head % 32 == 0) {
+        ++st_calls;
+        static float* st_ref[16] = {};
+        static void* st_refq[16] = {};
+        const size_t nctx = (size_t) n_head * kv_lora;
+        const size_t nq8 = (size_t) n_head * v_head / 32 * sizeof(block_q8_1);
+        if (st_ref[dev] == nullptr &&
+            (cudaMalloc(&st_ref[dev], nctx * sizeof(float)) != cudaSuccess ||
+             cudaMalloc(&st_refq[dev], nq8) != cudaSuccess)) {
+            cudaGetLastError();
+            st_ref[dev] = nullptr;
+        } else {
+            pass(0, n_head);                                   // the reference: one unsplit pass
+            cudaStreamSynchronize(s);                           // the passes run on the engine stream
+            cudaMemcpy(st_ref[dev], ctx, nctx * sizeof(float), cudaMemcpyDeviceToDevice);
+            cudaMemcpy(st_refq[dev], out_q8_1, nq8, cudaMemcpyDeviceToDevice);
+            const int st_per = (n_head + 2) / 3;               // 64 -> 22/22/20, a card's share
+            for (int h0 = 0; h0 < n_head; h0 += st_per) pass(h0, std::min(st_per, n_head - h0));
+            cudaStreamSynchronize(s);
+            float* a = (float*) malloc(nctx * sizeof(float));
+            float* b = (float*) malloc(nctx * sizeof(float));
+            unsigned char* qa = (unsigned char*) malloc(nq8);
+            cudaMemcpy(a, st_ref[dev], nctx * sizeof(float), cudaMemcpyDeviceToHost);
+            cudaMemcpy(b, ctx, nctx * sizeof(float), cudaMemcpyDeviceToHost);
+            cudaMemcpy(qa, st_refq[dev], nq8, cudaMemcpyDeviceToHost);
+            double maxabs = 0.0;
+            long long nctx_diff = 0;
+            for (size_t i = 0; i < nctx; ++i) {
+                const double d = (double) a[i] - (double) b[i];
+                if (a[i] != b[i]) ++nctx_diff;
+                if (std::fabs(d) > maxabs) maxabs = std::fabs(d);
+            }
+            long long nq8_diff = 0;
+            {
+                unsigned char* qb = (unsigned char*) malloc(nq8);
+                cudaMemcpy(qb, out_q8_1, nq8, cudaMemcpyDeviceToHost);
+                for (size_t i = 0; i < nq8; ++i) if (qa[i] != qb[i]) ++nq8_diff;
+                free(qb);
+            }
+            std::fprintf(stderr, "A062 selftest call %d n_head=%d window=%d n_sel=%d n_chunks=%d: "
+                                 "ctx %lld/%zu differ, max_abs %.9g; q8 %lld/%zu bytes differ%s\n",
+                         st_calls, n_head, st_per, n_sel, (n_sel + MLA_CHUNK - 1) / MLA_CHUNK,
+                         nctx_diff, nctx, maxabs, nq8_diff, nq8,
+                         (nctx_diff == 0 && nq8_diff == 0) ? " -> BYTE-IDENTICAL" : "");
+            free(a);
+            free(b);
+            free(qa);
+            // leave the layer on the unsplit result, whatever the test said
+            cudaMemcpy(out_q8_1, st_refq[dev], nq8, cudaMemcpyDeviceToDevice);
+        }
+    }
 }
 
 void swiglu_q8(const float* gate, const float* up, float limit, int n, void* hq, cudaStream_t s) {
@@ -7116,7 +8899,7 @@ void moe_wait(const MoeDev& d, int n_embd, cudaStream_t s) {
 
 void moe_cpu_wait_streams(const MoeDev& d, int n_embd, const float* post, float* R, int hc, cudaStream_t s) {
     if (d.cpu_seq == nullptr) return;
-    moe_cpu_wait_streams_kernel<<<1, 1024, 0, s>>>(d, n_embd, post, R, hc);
+    moe_cpu_wait_streams_kernel<<<8, 256, 0, s>>>(d, n_embd, post, R, hc);   // A339: A156 grid form
     launch_check("moe_cpu_wait_streams");
 }
 
@@ -7277,14 +9060,53 @@ void launch_expert_gu(const MoeDev& d, int k, int n_embd, int n_ff, float limit,
         limit, (const block_q8_1*) xq, (block_q8_1*) hq, (const uint8_t*) sh_down, sh_type,
         (const block_q8_1*) sh_hq, n_ff_sh, sh_out);
     if constexpr (SPLIT) {
-        if (shared) rdna_shared_down_kernel<<<(n_embd + 7) / 8, 256, 0, s>>>(
-            (const uint8_t*) sh_down, sh_type, (const block_q8_1*) sh_hq, n_ff_sh, n_embd, sh_out);
+        if (shared) {
+            // A430: (n_embd + 7) / 8 is exactly 512 at n_embd = 4096, the dispatch-stall band. One spare
+            // block: `row = blockIdx.x * 8 + wave` is then >= n_out for all its waves and it stores nothing.
+            static const bool a430_down_on = a430_band_flag("MAYA_GLM_A430_DOWN");
+            static const bool shdown_mv14_on = [] {
+                const char* v = std::getenv("MAYA_GLM_SHDOWN_MV14");
+                return v == nullptr || v[0] != '0';
+            }();
+            if (shdown_mv14_on && sh_type == 14 && (n_ff_sh & 255) == 0) {
+                if (std::getenv("MAYA_GLM_SHDOWN_MV14_TRACE") != nullptr) {
+                    static bool traced[16] = {};
+                    int dev = 0;
+                    cudaGetDevice(&dev);
+                    if (dev >= 0 && dev < 16 && !traced[dev]) {
+                        traced[dev] = true;
+                        std::fprintf(stderr, "[A697b] shdown_mv14 dev=%d sh_type=%d n_in=%d n_out=%d\n",
+                                     dev, sh_type, n_ff_sh, n_embd);
+                    }
+                }
+                MvBatch mb{};
+                mb.n = 1;
+                mb.skip = d.skip;
+                MvJob& j = mb.j[0];
+                j.type = 14;
+                j.w = sh_down;
+                j.xq = sh_hq;
+                j.xf = nullptr;
+                j.bias = nullptr;
+                j.y = sh_out;
+                j.n_in = n_ff_sh;
+                j.n_out = n_embd;
+                j.alpha = 1.0f;
+                const int blocks = (n_embd + MV_ROWS - 1) / MV_ROWS;
+                mb.blk_end[0] = blocks;
+                varc::mv_c14<<<a430_nudge_blocks((unsigned) blocks, a430_down_on), 256, 0, s>>>(mb);
+            } else {
+                rdna_shared_down_kernel<<<a430_nudge_blocks((n_embd + 7) / 8, a430_down_on), 256, 0, s>>>(
+                    (const uint8_t*) sh_down, sh_type, (const block_q8_1*) sh_hq, n_ff_sh, n_embd, sh_out);
+            }
+        }
     }
 }
-template<int T, int NR, bool GLOBAL = false, bool LUT = true, bool DIRECT = false, bool WIDE = false>
+template<int T, int NR, bool GLOBAL = false, bool LUT = true, bool DIRECT = false, bool WIDE = false,
+         int MINB = 1, bool SER = false>
 void launch_expert_down(const MoeDev& d, int k, int n_embd, int n_ff, size_t off, const void* hq,
                const float* sh, float* out, cudaStream_t s) {
-    moe_down_kernel<T, NR, LUT, GLOBAL, DIRECT, WIDE><<<n_embd / NR, 256, 0, s>>>(d, k, n_embd, n_ff, off,
+    moe_down_kernel<T, NR, LUT, GLOBAL, DIRECT, WIDE, false, 0, 1, false, MINB, SER><<<n_embd / NR, 256, 0, s>>>(d, k, n_embd, n_ff, off,
         (const block_q8_1*) hq, sh, out);
 }
 } // namespace
@@ -7311,6 +9133,43 @@ void moe_gate_up(int gu_type, const MoeDev& d_in, int k, int n_embd, int n_ff, f
 #endif
     const bool sh = sh_down != nullptr && sh_out != nullptr;
     if (sh && !ext_shared_down_ok(sh_type)) return;   // glm-dsa B10.7: a type the fused shared down cannot dot
+#if defined(MAYA_USE_HIP)
+    // A322 (09.12.): the routed gate/up without the shared-expert branch (template SPLIT).  In the shipped
+    // kernel the `ei == k` block carries any_row_dot's 14-type switch for the shared expert's down rows;
+    // on gfx906 that puts the whole kernel at 128 VGPR, 80 SGPR, 44 B private and 13 spill instructions
+    // (llvm-readelf --notes, 09.12.).  SPLIT compiles the branch out (glm_fast.cu:5790 `if constexpr
+    // (!SPLIT)`) and launches rdna_shared_down_kernel after the routed grid.  Opt-in until measured.
+    static const bool gu_split_on = [] {
+        const char* v = std::getenv("MAYA_GLM_GU_SPLIT");
+        return v != nullptr && v[0] == '1';
+    }();
+    if (gu_split_on && gu_type == 22) {
+        // A715: das Vorzieh-Flag liegt als __device__-Wert im Binary (ein Binary, zwei Arme)
+        static const bool gu22_pf_on = [] {
+            const char* v = std::getenv("MAYA_GLM_GU22_PF");
+            return v != nullptr && v[0] == '1';
+        }();
+        static const bool gu22_pf_set = [] {
+            int f = gu22_pf_on ? 1 : 0;
+            hipMemcpyToSymbol(g_gu22_pf_d, &f, sizeof(f));
+            return true;
+        }();
+        static const bool once = [] {
+            const char* pv = std::getenv("MAYA_GLM_GU22_PF");
+            int dev = -1;
+            if (hipGetDevice(&dev) == hipSuccess)
+                std::fprintf(stderr, "glm experts: CUDA%d IQ2_S gate/up on the SPLIT kernel (token path, A715 PF=%d)\n",
+                             dev, (pv != nullptr && pv[0] == (char) 49) ? 1 : 0);
+            return true;
+        }();
+        (void) once;
+        (void) gu22_pf_set;
+        launch_expert_gu<22, 16, false, false, true>(d, k, n_embd, n_ff, limit, xq, hq, sh_down, sh_type, sh_hq,
+                                                     n_ff_sh, sh_out, s);
+        launch_check("moe_gate_up split");
+        return;
+    }
+#endif
     const dim3 grid((unsigned) (n_ff / GU_ROWS), (unsigned) (k + (sh ? 1 : 0)));
     const auto* X = (const block_q8_1*) xq;
     auto* H = (block_q8_1*) hq;
@@ -7429,6 +9288,34 @@ void moe_down(int d_type, const MoeDev& d_in, int k, int n_embd, int n_ff, size_
 #endif
     const int blocks = n_embd / DOWN_ROWS;   // n_embd % DOWN_ROWS == 0 (4096)
     const auto* H = (const block_q8_1*) hq;
+    if (std::getenv("MAYA_GLM_DBG_MOE") != nullptr) {
+        static std::atomic<int> shown{0};
+        if (shown.fetch_add(1) < 3)
+            std::fprintf(stderr, "A094 moedbg: down d_type=%d n_embd=%d n_ff=%d k=%d blocks=%d\n", d_type, n_embd,
+                         n_ff, k, blocks);
+    }
+    {
+        const int ser_arm = (n_embd % DOWN_ROWS == 0 && (d_type == 18 || d_type == 21)) ? moe_down_ser_arm() : 0;
+        if (ser_arm == 1 || ser_arm == 5) {
+            note_moe_down_ser(ser_arm);
+            if (d_type == 18) {
+                if (ser_arm == 5) launch_expert_down<18, DOWN_ROWS, false, false, false, false, 5, true>(d, k, n_embd, n_ff, down_off, H, sh_out, out, s);
+                else launch_expert_down<18, DOWN_ROWS, false, false, false, false, 1, true>(d, k, n_embd, n_ff, down_off, H, sh_out, out, s);
+            } else {
+                if (ser_arm == 5) launch_expert_down<21, DOWN_ROWS, false, false, false, false, 5, true>(d, k, n_embd, n_ff, down_off, H, sh_out, out, s);
+                else launch_expert_down<21, DOWN_ROWS, false, false, false, false, 1, true>(d, k, n_embd, n_ff, down_off, H, sh_out, out, s);
+            }
+            launch_check("moe_down A687 SER");
+            return;
+        }
+    }
+    if (moe_down_pf2_on() && d_type == 21 && n_embd % DOWN_ROWS == 0) {
+        note_moe_down_pf2();
+        moe_down_kernel<21, DOWN_ROWS, false, false, false, false, false, 2><<<blocks, 256, 0, s>>>(
+            d, k, n_embd, n_ff, down_off, H, sh_out, out);
+        launch_check("moe_down");
+        return;
+    }
     switch (d_type) {
 #define GLMF_DN(T) \
         case T: moe_down_kernel<T><<<blocks, 256, 0, s>>>(d, k, n_embd, n_ff, down_off, H, sh_out, out); break;
@@ -7462,6 +9349,31 @@ bool win_dedup_shape(int gu_type, int d_type, int T, int k) {
     (void) gu_type, (void) d_type, (void) T, (void) k;
     return false;
 #endif
+}
+
+// A288: the MULTI down's geometry.  S = 2 (two row slots per expert) only where it fits the eight warp
+// slots, i.e. k * 2 <= 8 - the TP3 width; at k = 8 (the production window's k = n_exp_used) all eight warps
+// already carry loads and only the faster codebook copy (TVEC) remains.  MAYA_GLM_MULTI_DOWN_S=1|2 and
+// MAYA_GLM_MULTI_DOWN_TVEC=0 force an arm for the A/B (one binary, one process - the bench's --window gate).
+template<int TT>
+inline void moe_down_multi_launch(const MoeDev& d, int k, int n_embd, int n_ff, size_t down_off,
+                                  const block_q8_1* hc, const float* sh_out, float* out,
+                                  unsigned blocks, unsigned mblocks, int warps, int S, bool tvec,
+                                  cudaStream_t s) {
+    if constexpr (TT == 22) {
+        if (S == 2) {
+            moe_down_kernel<TT, DOWN_ROWS, false, false, false, false, true, 0, 2, true><<<mblocks, (unsigned) (32 * warps), 0, s>>>(
+                d, k, n_embd, n_ff, down_off, hc, sh_out, out);
+            return;
+        }
+    }
+    (void) mblocks; (void) warps; (void) S;
+    if (tvec)
+        moe_down_kernel<TT, DOWN_ROWS, false, false, false, false, true, 0, 1, true><<<blocks, 256, 0, s>>>(
+            d, k, n_embd, n_ff, down_off, hc, sh_out, out);
+    else
+        moe_down_kernel<TT, DOWN_ROWS, false, false, false, false, true><<<blocks, 256, 0, s>>>(
+            d, k, n_embd, n_ff, down_off, hc, sh_out, out);
 }
 
 bool moe_experts_multi(int gu_type, int d_type, const MoeDev& d_in, int k, int n_embd, int n_ff, float limit,
@@ -7541,10 +9453,32 @@ bool moe_experts_multi(int gu_type, int d_type, const MoeDev& d_in, int k, int n
                 d, k, n_embd, n_ff, down_off, HC, sh_out, out);
     } else {
         const unsigned blocks = (unsigned) (n_embd / DOWN_ROWS * T);
+        // A288: two row slots per expert where the eight warp slots hold them (k <= 4: the TP3 width; at k = 8,
+        // the production window, all eight warps already carry loads), plus A270's four-deep codebook copy.
+        // Both are bit-exact: same rows, same lane partition per row, same order in the combine.
+        const char* s_env = std::getenv("MAYA_GLM_MULTI_DOWN_S");
+        int S = s_env != nullptr ? std::atoi(s_env) : (k * 2 <= 8 ? 2 : 1);
+        if (S != 2 || k * 2 > 8 || n_embd % (DOWN_ROWS * 2) != 0) S = 1;
+        const char* t_env = std::getenv("MAYA_GLM_MULTI_DOWN_TVEC");
+        const bool tvec = t_env == nullptr || std::atoi(t_env) != 0;
+        const int warps = S == 2 ? ((k * 2 + 1) / 2) * 2 : 8;
+        const unsigned mblocks = (unsigned) (n_embd / (DOWN_ROWS * S) * T);
+        if (std::getenv("MAYA_GLM_DBG_MOE") != nullptr) {
+            static std::atomic<int> shown{0};
+            if (shown.fetch_add(1) < 200)
+                std::fprintf(stderr, "A094/A288 moedbg: multi down d_type=%d n_embd=%d n_ff=%d k=%d T=%d blocks=%u "
+                                     "S=%d warps=%d tvec=%d\n",
+                             d_type, n_embd, n_ff, k, T, blocks, S, warps, (int) tvec);
+        }
+        if (moe_down_pf2_on() && d_type == 21 && n_embd % DOWN_ROWS == 0) {
+            note_moe_down_pf2();
+            moe_down_kernel<21, DOWN_ROWS, false, false, false, false, true, 2><<<blocks, 256, 0, s>>>(
+                d, k, n_embd, n_ff, down_off, HC, sh_out, out);
+        } else
         switch (d_type) {
 #define GLMF_DNM(TT) \
-            case TT: moe_down_kernel<TT, DOWN_ROWS, false, false, false, false, true><<<blocks, 256, 0, s>>>( \
-                d, k, n_embd, n_ff, down_off, HC, sh_out, out); break;
+            case TT: moe_down_multi_launch<TT>(d, k, n_embd, n_ff, down_off, HC, sh_out, out, blocks, mblocks, \
+                                               warps, S, tvec, s); break;
             GLMF_DNM(16) GLMF_DNM(18) GLMF_DNM(19) GLMF_DNM(23) GLMF_DNM(10) GLMF_DNM(11) GLMF_DNM(17) GLMF_DNM(22)
             GLMF_DNM(21) GLMF_DNM(29) GLMF_DNM(12) GLMF_DNM(13) GLMF_DNM(14)
 #undef GLMF_DNM

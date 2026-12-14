@@ -1,0 +1,36 @@
+
+--------------------------------------------------------------------------------
+gfx906_kit v0.1.0 - Apache License 2.0
+  https://github.com/webzone/gfx906-kit, commit 9711fd5 ("gfx906-kit v0.1.0")
+  Vendored unmodified under include/gfx906_kit/ (A233, 2026-12-07).
+  Audit: run/kette/A233/A233/w1.md. Nothing in the token path calls it yet;
+  the one mechanism worth reusing (DPP/ds_swizzle warp butterfly) already exists
+  in src/kernels/cuda/glm_batch.cu:57-72 and src/kernels/cuda/glm_fast.cu:82-96.
+
+--------------------------------------------------------------------------------
+Sources without a licence file (user decision, 2026-12-07: "test it, build it in,
+leave a note"). Any file taken from these must carry a header
+"from <repo>@<commit>, no licence stated" and stay separable, so a public
+release can drop it on request.
+
+  (currently none taken - this section is the register, not a claim)
+
+Reviewed, nothing taken (status 2026-12-07):
+  NTU-Semiconductor-Club/gpu-workshop  commit f359f76  no LICENSE file  - lecture/lab material, no kernel taken
+
+--------------------------------------------------------------------------------
+Own changes ported back from posten trees (not third-party code)
+
+A412 (2026-12-12) - the TP3 prompt path, back into this tree from the posten trees
+/root/a296/tree, /root/a346/tree and /root/a380/tree. All of it is our own code, written
+in A296 (batched prompt over a tensor-parallel group), A325 (partial attention head tile)
+and A380 (the member body's lifetime). Applied as a patch series, two patches:
+  0001-a325-partial-head-tile.patch
+      src/kernels/cuda/glm_batch.cu, include/maya/kernels/glm_batch.hpp,
+      src/core/glm_prefill_dsa.cu, src/core/glm_prefill_dsa.hpp
+  0002-a296-tp-prompt-path.patch
+      include/maya/core/glm_model.hpp, src/core/glm_prefill.cu, src/core/glm_tp.cu
+The path is behind MAYA_GLM_TP_PROMPT=1 (default 0: the token path reads prompts, as
+before); it is entered, runs the group's collectives and stops at the router defect under
+tensor parallel (A411, "prompt layer 3 invalid expert ID or non-finite score"). Numbers and
+the gate: run/kette/A412/A412/w1.md.

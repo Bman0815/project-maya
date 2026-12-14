@@ -25,7 +25,11 @@ std::mutex g_mu;
 Store* store_of(Glm5Model& model) {
     static std::map<const Glm5Model*, std::unique_ptr<Store>> stores;
     const char* dir = std::getenv("MAYA_GLM_PROMPT_CACHE_DIR");
-    if (dir == nullptr || dir[0] == '\0' || !model.fast() || model.geometry().arch != GlmArch::GlmDsa) return nullptr;
+    // A236: every architecture that has Maya's slot files (slot_save / slot_load) - glm-dsa AND glm5-next.  Until A236
+    // this read `arch != GlmArch::GlmDsa`, which turned the store off for glm5-next (GLM-5.3-Flash): the directory
+    // stayed empty and not one line was logged in production (A236 BEFUND 1).  glm5-next restores whole entries only
+    // (cfg.exact_entries below), because its KDA layers carry a recurrent state that no prefix of an entry holds.
+    if (dir == nullptr || dir[0] == '\0' || !model.fast()) return nullptr;
     if (maya::glmenv::no_reuse_env()) {
         static bool said = false;
         if (!said) std::fprintf(stderr, "glm prompt cache: off (MAYA_GLM_NO_REUSE)\n");
@@ -36,7 +40,7 @@ Store* store_of(Glm5Model& model) {
     if (it == stores.end()) {
         auto s = std::make_unique<Store>();
         std::string log;
-        s->open(config_env(model.pcache_identity()), log);
+        s->open(config_env(model.pcache_identity(), model.geometry().arch != GlmArch::GlmDsa), log);
         if (!log.empty()) std::fprintf(stderr, "glm %s\n", log.c_str());
         it = stores.emplace(&model, std::move(s)).first;
     }
@@ -57,7 +61,17 @@ bool engine_on(Glm5Model& model) {
 void engine_put(Glm5Model& model, const std::vector<int32_t>& snap_tokens, bool text_only) {
     std::lock_guard<std::mutex> lk(g_mu);
     Store* s = store_of(model);
-    if (s == nullptr || !text_only || snap_tokens.empty() || model.snapshot_pos() != (int64_t) snap_tokens.size()) return;
+    // A236: MAYA_GLM_PCACHE_DEBUG says why a store was skipped - the four silent returns of this line cost a whole
+    // box window in A236 (the store opened and reported 0 entries, and nothing said which condition held).
+    if (s == nullptr || !text_only || snap_tokens.empty() || model.snapshot_pos() != (int64_t) snap_tokens.size()) {
+        if (const char* d = std::getenv("MAYA_GLM_PCACHE_DEBUG"); d != nullptr && d[0] != '0')
+            std::fprintf(stderr,
+                         "glm prompt cache: put skipped (store %d, text_only %d, tokens %zu, snapshot at %lld, "
+                         "min %zu)\n",
+                         s != nullptr, (int) text_only, snap_tokens.size(), (long long) model.snapshot_pos(),
+                         s != nullptr ? s->config().min_tokens : 0);
+        return;
+    }
     const auto t0 = std::chrono::steady_clock::now();
     std::string err;
     bool stored = false;
@@ -79,10 +93,26 @@ size_t engine_take(Glm5Model& model, const std::vector<int32_t>& prompt, bool te
     if (s == nullptr || !text_only) return 0;
     const auto t0 = std::chrono::steady_clock::now();
     std::string err;
+    // A236: the best match is the whole answer to "why nothing" - an entry too short, a divergence inside it, or
+    // exact_entries refusing a prefix restore.  Only with MAYA_GLM_PCACHE_DEBUG (one lookup more).
+    if (const char* d = std::getenv("MAYA_GLM_PCACHE_DEBUG"); d != nullptr && d[0] != '0') {
+        const Store::Match m = s->lookup(prompt);
+        std::fprintf(stderr,
+                     "glm prompt cache: lookup %zu prompt tokens (min %zu, exact %d) -> idx %d, lcp %zu, restore %zu, "
+                     "%zu entries\n",
+                     prompt.size(), s->config().min_tokens, (int) s->config().exact_entries, m.idx, m.lcp, m.restore,
+                     s->entries().size());
+    }
     const size_t n = s->take(prompt, [&](const std::string& path, int64_t n_file, int64_t n_use, std::string& e) {
+        if (const char* d = std::getenv("MAYA_GLM_PCACHE_DEBUG"); d != nullptr && d[0] != '0')
+            std::fprintf(stderr, "glm prompt cache: restoring entry %s (%lld file, %lld use)\n", path.c_str(),
+                         (long long) n_file, (long long) n_use);
         return model.slot_load_prefix(path, n_file, n_use, e);
     }, err);
     if (n == 0) {
+        if (const char* d = std::getenv("MAYA_GLM_PCACHE_DEBUG"); d != nullptr && d[0] != '0')
+            std::fprintf(stderr, "glm prompt cache: nothing restored for %zu prompt tokens (%zu entries, err \"%s\")\n",
+                         prompt.size(), s->entries().size(), err.c_str());
         if (!err.empty()) {
             std::fprintf(stderr, "glm prompt cache: a restore failed (%s) - the entry is removed, the prompt is read\n",
                          err.c_str());

@@ -87,8 +87,9 @@ void dequant16(int type, const void* blocks, int64_t row0, int64_t rows, int64_t
 /// The glm-dsa attention weights of layer il the prompt layer cannot serve ("" when all are covered).
 std::string uncovered(const glmdsa::GlmDsaFast* dsa, int il);
 
-/// prefill_setup's geometry gate: Maya's rule on glm5-next (kv_lora 512, n_head % 16, kda_head_dim 128); on glm-dsa
-/// the batched kernels' limits (kv_lora <= 512 and % 32, qk_rope 0 / 64, n_head % 16, idx_key <= 128, top-k > 0).
+/// prefill_setup's geometry gate: Maya's rule on glm5-next (kv_lora 512, n_head >= 16 - the attention tiles heads in
+/// 16s and masks the partial tile since A325 -, kda_head_dim 128); on glm-dsa the batched kernels' limits (kv_lora
+/// <= 512 and % 32, qk_rope 0 / 64, n_head % 16, idx_key <= 128, top-k > 0).
 bool geometry_ok(const Glm5Geometry& g);
 /// B14.2 at setup: the expert type's MMQ instances are real on this device (cached per type; always true off
 /// glm-dsa and on HIP).

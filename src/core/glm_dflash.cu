@@ -1799,6 +1799,18 @@ bool Glm5Model::decode_dflash(maya::kernels::SamplerParams& sp, int64_t max_new,
     static const bool explore = getenv("MAYA_GLM_DFLASH_EXPLORE") != nullptr;
     // the pipelined window (its parts on consecutive tokens at once) or the batched one: dflash_pipelined
     const bool pipe = split_next_ != nullptr && dflash_pipelined(std::max(2, n_parts_), !g_.mhc());
+    // A136 marker (log only): which verify window this process uses - pipelined or batched.  Both arms build
+    // from this same source; the line exists so an arm's window kind is visible in the engine log (A084).
+    {
+        static const bool once = [&] {
+            const char* wp = std::getenv("MAYA_GLM_WIN_PIPE");
+            std::fprintf(stderr, "glm dflash window: %s (parts %d, mHC %d, MAYA_GLM_WIN_PIPE=%s)\n",
+                         pipe ? "pipelined" : "batched", std::max(2, n_parts_), (int) g_.mhc(),
+                         (wp != nullptr && wp[0] != '\0') ? wp : "unset");
+            return true;
+        }();
+        (void) once;
+    }
     // the defaults (n_max / p_min < 0): on the pipelined window a draft after a wrong one costs little (its work is
     // skipped) - Maya-L over 9 GPUs, 5 prompts: 0.3 / 0.5 / 0.7 / none within ~2% of each other, 0.5 the steadiest on
     // a long context (53.8 against 43-52 tok/s at 0.3).  The batched window on two GPUs: a draft a round whatever its
@@ -1820,6 +1832,30 @@ bool Glm5Model::decode_dflash(maya::kernels::SamplerParams& sp, int64_t max_new,
         p_cum = getenv("MAYA_GLM_DFLASH_CUM") ? (float) std::atof(getenv("MAYA_GLM_DFLASH_CUM"))
                                                 : batched_split ? 0.9f : 0.0f;
     if (pipe) n_max = std::min(n_max, kPipeMax - 1);   // the pipelined window's slots
+    // MAYA_GLM_DFLASH_T=<T> (A359): pin the window's LENGTH instead of letting the selector's confidences pick it -
+    // T-1 drafts a round and every one of them kept (p_min / p_cum off), so the number of verified rows is T in every
+    // round and a c(T) curve is measurable at the pillar.  The drafter's block (glm_dflash block 8) and the window's
+    // slots still cap it, and a request's own --spec / spec_min_p / spec_n_min / spec_cum still wins by min().
+    // 0 or unset: as before - the drafter cuts at p_min / p_cum.  A/B only, not a default.
+    static const int t_fixed = [] {
+        const char* e = getenv("MAYA_GLM_DFLASH_T");
+        return e != nullptr ? std::max(0, std::atoi(e)) : 0;
+    }();
+    if (t_fixed > 0) {
+        n_max = std::max(1, std::min(n_max, std::min(t_fixed, D.block()) - 1));
+        if (pipe) n_max = std::min(n_max, kPipeMax - 1);
+        // the switch owns the length: every draft it pays for is also checked.  --spec-min-p (0.75 in
+        // start-maya.sh) and spec_cum would cut the window again, so they are off while MAYA_GLM_DFLASH_T is set.
+        n_min = n_max;
+        p_min = 0.0f;
+        p_cum = 0.0f;
+        static bool once = false;   // the arm's mark (0e): one line per process, only MAYA_GLM_DFLASH_T has it
+        if (!once) {
+            once = true;
+            std::fprintf(stderr, "glm dflash: MAYA_GLM_DFLASH_T=%d -> %d drafts a round, every one kept (p_min %.2f, "
+                                 "p_cum %.2f)\n", t_fixed, n_max, (double) p_min, (double) p_cum);
+        }
+    }
     // the last window's late tokens and the commit behind them done before the caller reads the state - on every
     // way out, an error's too
     const auto drain = [&] {

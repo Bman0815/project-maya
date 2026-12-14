@@ -33,7 +33,20 @@ namespace maya::core {
 
 bool Glm5Model::slot_load_prefix(const std::string& path, int64_t n_file, int64_t n_use, std::string& err) {
     if (!lay_.glm_dsa()) {
-        err = "a prefix restore needs glm-dsa's append-only caches";
+        // A236: glm5-next (GLM-5.3-Flash, Maya's MAYALST2 slot file).  The file holds the token-indexed caches up to
+        // n_file, the KDA layers' snapshot (n_rec runs) and the open pool, all at n_file; slot_load reads exactly that
+        // back (it checks n == n_pos) and snapshot_restore puts the KDA runs into the live state and the model at
+        // n_file.  Only the WHOLE entry is a valid target: the recurrent state of a shorter prefix is neither in the
+        // file nor recomputable (34 KDA layers, a state that accumulates over the tokens).  The store asks for no
+        // shorter restore on this architecture (StoreConfig::exact_entries, glm_prompt_cache.cpp).
+        if (n_use != n_file) {
+            err = "a glm5-next state is recurrent: only the whole entry can be restored";
+            return false;
+        }
+        return slot_load(path, n_file, err);
+    }
+    if (!lay_.glm_dsa()) {
+        err = "a prefix restore needs glm-dsa's append-only caches";   // (unreachable since A236: the branch above)
         return false;
     }
     std::ifstream f(path, std::ios::binary);

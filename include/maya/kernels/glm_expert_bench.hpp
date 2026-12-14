@@ -29,6 +29,7 @@ void mv_config(int r, int u, int wpb, int lds);
 // glm_attn_bench: the decode attention's take-two kernels by label (glm_fast.cu - dsa_score2 [r|s][l|x][1|2]b<2|4|8|16>,
 // mla_split2 h<16|32|64>[l|x][v|e][c|o]); "original" the original kernels; nullptr the engine's env again.  false: no label
 bool dsa_score_config(const char* label);
+bool dsa_select_config(int on);   // A718: 0 the reference's one-block select, 1 the split one
 bool mla_attn_config(const char* label);
 // 1: this device's code reduces across the VALU's lanes (the RDNA3 DPP butterfly), 0: through the shuffles, -1: unknown
 int lanes_kind(cudaStream_t s);

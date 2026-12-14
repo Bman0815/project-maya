@@ -73,8 +73,9 @@ size_t restore_len(size_t lcp, size_t n_entry, size_t n_prompt) {
     return cap;
 }
 
-StoreConfig config_env(const std::string& identity) {
+StoreConfig config_env(const std::string& identity, bool exact_entries) {
     StoreConfig c;
+    c.exact_entries = exact_entries;
     if (const char* d = std::getenv("MAYA_GLM_PROMPT_CACHE_DIR")) c.dir = d;
     c.cap_bytes = (uint64_t) (std::max(0.0, env_num("MAYA_GLM_PROMPT_CACHE_GB", 64.0)) * 1073741824.0);
     c.max_entries = (size_t) std::max(1.0, env_num("MAYA_GLM_PROMPT_CACHE_MAX", 64.0));
@@ -195,8 +196,14 @@ bool Store::open(const StoreConfig& c, std::string& log) {
     }
     on_ = true;
     char b[320];
-    std::snprintf(b, sizeof b, "prompt cache: %s holds %zu entr%s of this model (%.2f GB, cap %.1f GB)", cfg_.dir.c_str(),
-                  e_.size(), e_.size() == 1 ? "y" : "ies", (double) total_bytes() / 1e9, (double) cfg_.cap_bytes / 1e9);
+    // A236: the two settings a measurement can get wrong are in the line - the shortest state stored/restored and
+    // whether only whole entries restore (a recurrent state model).  Without them a log that says "0 entries" cannot
+    // tell a wrong MIN from a store that never wrote.
+    std::snprintf(b, sizeof b,
+                  "prompt cache: %s holds %zu entr%s of this model (%.2f GB, cap %.1f GB; min %zu tokens%s)",
+                  cfg_.dir.c_str(), e_.size(), e_.size() == 1 ? "y" : "ies", (double) total_bytes() / 1e9,
+                  (double) cfg_.cap_bytes / 1e9, cfg_.min_tokens,
+                  cfg_.exact_entries ? ", whole entries only (recurrent state)" : "");
     log = b;
     if (foreign_) {
         char f[160];
@@ -271,6 +278,9 @@ Store::Match Store::lookup(const std::vector<int32_t>& prompt) const {
         }
         while (lcp < prompt.size() && lcp < e.tokens.size() && prompt[lcp] == e.tokens[lcp]) ++lcp;
         const size_t r = restore_len(lcp, e.tokens.size(), prompt.size());
+        // A236: a model with recurrent state restores the whole entry only (StoreConfig::exact_entries): a shorter
+        // restore would leave the KDA state of the entry's end under a prompt that stops earlier.
+        if (cfg_.exact_entries && r != e.tokens.size()) continue;
         if (r < cfg_.min_tokens) continue;
         if (r > best.restore || (r == best.restore && best.idx >= 0 && e.used > e_[(size_t) best.idx].used)) {
             best.idx = (int) i;

@@ -1329,6 +1329,16 @@ static bool q8_wide() {
     static const bool on = !(std::getenv("MAYA_IQ_Q8_WIDE") && std::getenv("MAYA_IQ_Q8_WIDE")[0] == '0');
     return on;
 }
+// A424: the long-row instance (mv_kernel_ns1) for the token path's rows of >= 8 sub-blocks a lane (k >= 8192).
+// MAYA_IQ_MV_NS=1 turns it on; default OFF - it buys nothing measurable in this tree AND it reaches no served
+// engine (this file is compiled into maya-ds4 / DS-V4 only, not into maya / GLM).  A424 w1.md, NUMBERS: on the
+// down form the tree's mv_kernel ran 22,76 us, A408's arm D 22,73 us; ns1 is ISA-identical to arm D (782
+// instructions, 59 VGPR, 1 barrier, 20 ds_read, 0 scratch), so it is the same machine code and the same time.
+// A408's 28,7 us baseline was the pre-A436 copy (26,91 us in the same run).  Opt-in only.
+static bool mv_ns_on() {
+    static const bool on = (std::getenv("MAYA_IQ_MV_NS") && std::getenv("MAYA_IQ_MV_NS")[0] == '1');
+    return on;
+}
 template <int T, int NC, bool WIDE = false>
 __global__ void __launch_bounds__(kThreads) mv_kernel(const Jobs J) {
     pdl_wait();
@@ -1349,18 +1359,77 @@ __global__ void __launch_bounds__(kThreads) mv_kernel(const Jobs J) {
         if constexpr (WIDE) decode_q8_wide(w, kb, s);
         else decode<T>(w, kb, tab, s);
 #pragma unroll
+        // A436: with NC == 1 the runtime guard `c < b.ncol` is dead (mv() rejects ncol < 1, ds4_iq.cu:2987) but
+        // it wrapped the loop body in a divergent branch and clang then drained every table read
+        // (s_waitcnt lgkmcnt(0)) instead of overlapping them: 242 -> 229 instructions, gate_up 27,47 -> 24,88 us,
+        // down 32,11 -> 26,78 us, bit-exact (0/4096, 0/1365, 0/2731).  See run/kette/A436/A436/w1.md.
         for (int c = 0; c < NC; ++c)
-            if (c < b.ncol) {
+            if (NC == 1 || c < b.ncol) {
                 const int4* xp = (const int4*) (b.xq + (size_t) c * b.k + (size_t) kb * 32);
                 acc[c] = fmaf(b.xd[(size_t) c * nsb + kb], sub_dot<T, kMinMV>(s, xp[0], xp[1]), acc[c]);
             }
     }
 #pragma unroll
     for (int c = 0; c < NC; ++c)
-        if (c < b.ncol) {
+        if (NC == 1 || c < b.ncol) {
             const float v = warp_sum(acc[c]);
             if (lane == 0) b.y[c * b.ycs + row] = b.alpha * v + (b.bias != nullptr ? b.bias[row] : 0.0f);
         }
+}
+
+// A424 (09.12.): the long-row instance of the token GEMV.  A408 measured this shape as a module: the down matrix
+// (k = 12288, n = 1365 a card, IQ2_S) ran 21,2 us against 26,2 us of the then-current tree, gate bit-exact.  On
+// THIS tree the delta is gone: A436's branch removal took the tree's own mv_kernel to the same place.  The A424
+// interleaved bench (SYNTH, 09.12. 06:37, gate 0/4096 0/1365 0/2731, /root/a424/work/run_a424.log) measured the
+// down form at 22,76 us for the tree's mv_kernel and 22,73 us for A408's arm D; this instance compiles to the
+// same instruction stream as arm D (782 instructions, 59 VGPR, 1 barrier, 20 ds_read, 0 scratch, 0 s_waitcnt
+// difference), so it is the same time.  The 26,9 us arm in that run was the verbatim pre-A436 copy, not the
+// tree.  And this file is compiled into maya-ds4 (DS-V4) only - not into maya (GLM), which is what the pillar
+// serves.  Hence opt-in (MAYA_IQ_MV_NS=1).  Chosen per job, only for rows of at least 8 sub-blocks a lane
+// (k >= 8192), NC = 1; the arithmetic, the decode and the order of the sums are mv_kernel's - the same bits.
+template <int T>
+__global__ void __launch_bounds__(kThreads) mv_kernel_ns1(const Jobs J) {
+    pdl_wait();
+    pdl_trigger();
+    __shared__ uint32_t tab[Ty<T>::TAB > 0 ? Ty<T>::TAB : 1];
+    load_tab<T>(tab);
+    __syncthreads();
+    const MvJob& b = J.j[blockIdx.y];
+    const int row = blockIdx.x * kWarps + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    if (row >= b.n) return;
+    const uint8_t* w = b.w + (size_t) row * b.ld;
+    const int nsb = b.k / 32;
+    float acc = 0.0f;
+    if (nsb <= 128) {   // (dead for this instance - k >= 8192 means nsb >= 256; it is the branch A408 measured)
+        int4 xa[4], xb[4];
+        float xs[4];
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const int kb = lane + 32 * q;
+            const bool in = kb < nsb;
+            const int4* xp = (const int4*) (b.xq + (size_t) (in ? kb : 0) * 32);
+            xa[q] = in ? xp[0] : make_int4(0, 0, 0, 0);
+            xb[q] = in ? xp[1] : make_int4(0, 0, 0, 0);
+            xs[q] = in ? b.xd[(size_t) kb] : 0.0f;
+        }
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const int kb = lane + 32 * q;
+            if (kb >= nsb) break;
+            Sub s;
+            decode<T>(w, kb, tab, s);
+            acc = fmaf(xs[q], sub_dot<T, kMinMV>(s, xa[q], xb[q]), acc);
+        }
+    } else {
+        for (int kb = lane; kb < nsb; kb += 32) {
+            Sub s;
+            decode<T>(w, kb, tab, s);
+            const int4* xp = (const int4*) (b.xq + (size_t) kb * 32);
+            acc = fmaf(b.xd[(size_t) kb], sub_dot<T, kMinMV>(s, xp[0], xp[1]), acc);
+        }
+    }
+    const float v = warp_sum(acc);
+    if (lane == 0) b.y[row] = b.alpha * v + (b.bias != nullptr ? b.bias[row] : 0.0f);
 }
 
 // mv_kernel for H jobs alike but for their offsets (a 3D matrix's heads: grid y = the head): head h's job is b0 with w,
@@ -1392,14 +1461,14 @@ __global__ void __launch_bounds__(kThreads) mv_heads_kernel(const MvJob b0, size
         else decode<T>(w, kb, tab, s);
 #pragma unroll
         for (int c = 0; c < NC; ++c)
-            if (c < b.ncol) {
+            if (NC == 1 || c < b.ncol) {
                 const int4* xp = (const int4*) (b.xq + (size_t) c * b.k + (size_t) kb * 32);
                 acc[c] = fmaf(b.xd[(size_t) c * nsb + kb], sub_dot<T, kMinMV>(s, xp[0], xp[1]), acc[c]);
             }
     }
 #pragma unroll
     for (int c = 0; c < NC; ++c)
-        if (c < b.ncol) {
+        if (NC == 1 || c < b.ncol) {
             const float v = warp_sum(acc[c]);
             if (lane == 0) b.y[c * b.ycs + row] = b.alpha * v + (b.bias != nullptr ? b.bias[row] : 0.0f);
         }
@@ -2239,6 +2308,20 @@ static bool mv_heads_reg_launch(const MvJob& b, int H, size_t ws, size_t xs, siz
 template <int T>
 void mv_nc(const Jobs& J, int nj, int max_n, int max_c, cudaStream_t s, bool wide = false) {
     const dim3 grid((unsigned) ((max_n + kWarps - 1) / kWarps), (unsigned) nj);
+    // A424: the token path's long rows (k >= 8192, one column) can take the long-row instance - the same sums.
+    // Off by default (mv_ns_on() needs MAYA_IQ_MV_NS=1): arm D, which this instance reproduces instruction for
+    // instruction, measures level with mv_kernel on this tree (22,73 against 22,76 us, down form), so there is
+    // nothing to adopt.  Every other shape stays mv_kernel in either case.
+    if constexpr (T == kIQ2_S) {
+        if (mv_ns_on() && max_c == 1 && nj > 0) {
+            bool all = true;
+            for (int i = 0; i < nj; ++i) all = all && J.j[i].k >= 8192 && J.j[i].k % 256 == 0;
+            if (all) {
+                pdl_launch(mv_kernel_ns1<T>, grid, kThreads, 0, s, J);
+                return;
+            }
+        }
+    }
 #if !defined(MAYA_USE_HIP)
     if constexpr (T == kQ8_0)
         if (wide && mv_reg_on() && max_c <= 8 && max_c >= mv_reg_min()) {

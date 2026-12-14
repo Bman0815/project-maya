@@ -118,6 +118,58 @@ __global__ void bf16_f32_mmvf_multi_kernel(const float* __restrict__ x, int64_t 
             if (k < n_tok) y[(size_t) k * ldy + blockIdx.x] = acc[k];
 }
 
+// A263 (07.12.2026) - software-pipelined window GEMV: constant trip count, the weight of every
+// pass is requested BEFORE the first dot runs, so all HBM requests of a lane are in flight at
+// once instead of one per dependent chain. Same per-lane pair order, the same two ordered FMAs
+// and the same warp/block reduction as bf16_f32_mmvf_multi_kernel, so every output is
+// bit-identical to it (A263 w1: differing=0 on 4096x4096, T=1/2/4/8).
+// Mechanism: m-schenker/Strata-gfx906 native_bf16.cu, STRATA_SMALL_UNR bit 0 ("the weight and
+// activation loads of the five passes are in flight together. The same FMAs in the same order"),
+// there for the n_in == 2560 router row; the two-stage form is ttdxq_gfx906-vllm@5cd3a39c
+// csrc/quantization/gguf/mmvq.cuh:573 ("weights stream from HBM while activations are L2-hot").
+// Only the weights are hoisted: the activations are L2-hot and hoisting them too regresses.
+template <int BLOCK_SIZE, int NT, int PASSES>
+__global__ void bf16_f32_mmvf_multi_pipe_kernel(const float* __restrict__ x, int64_t ldx,
+                                                const uint16_t* __restrict__ w, float* __restrict__ y,
+                                                int64_t ldy) {
+    const int t = threadIdx.x;
+    const uint16_t* row = w + (size_t) blockIdx.x * (2 * BLOCK_SIZE * PASSES);
+    const uint32_t* weights2 = reinterpret_cast<const uint32_t*>(row);
+    __shared__ float partials[NT][32];
+    if (t < 32)
+#pragma unroll
+        for (int k = 0; k < NT; ++k) partials[k][t] = 0.0f;
+    __syncthreads();
+    float acc[NT];
+#pragma unroll
+    for (int k = 0; k < NT; ++k) acc[k] = 0.0f;
+    uint32_t wv[PASSES];
+#pragma unroll
+    for (int q = 0; q < PASSES; ++q) wv[q] = weights2[t + q * BLOCK_SIZE];
+#pragma unroll
+    for (int q = 0; q < PASSES; ++q) {
+        const float w0 = f32_from_bf16((uint16_t) wv[q]), w1 = f32_from_bf16((uint16_t) (wv[q] >> 16));
+#pragma unroll
+        for (int k = 0; k < NT; ++k) {
+            const float2 input = reinterpret_cast<const float2*>(x + (size_t) k * ldx)[t + q * BLOCK_SIZE];
+            acc[k] = __fmaf_rn(w0, input.x, acc[k]);
+            acc[k] = __fmaf_rn(w1, input.y, acc[k]);
+        }
+    }
+#pragma unroll
+    for (int k = 0; k < NT; ++k) acc[k] = mmvf_warp_sum(acc[k]);
+    if ((t & 31) == 0)
+#pragma unroll
+        for (int k = 0; k < NT; ++k) partials[k][t / 32] = acc[k];
+    __syncthreads();
+    if (t < 32)
+#pragma unroll
+        for (int k = 0; k < NT; ++k) acc[k] = mmvf_warp_sum(partials[k][t]);
+    if (t == 0)
+#pragma unroll
+        for (int k = 0; k < NT; ++k) y[(size_t) k * ldy + blockIdx.x] = acc[k];
+}
+
 int mmvf_block_size(int64_t n_in) {
     int best = 32;
     int64_t best_iterations = (n_in + 63) / 64;
@@ -140,6 +192,20 @@ void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, f
         w == nullptr || y == nullptr || (reinterpret_cast<uintptr_t>(x) & 7u) != 0)
         throw std::invalid_argument("bf16_gemv_fp32_mmvf_multi: 1..8 rows, even n_in/ldx, aligned pointers");
     const cudaStream_t st = (cudaStream_t) stream;
+    // A263: n_in == 4096 at BLOCK_SIZE 256 is exactly 8 passes of 256 pairs - all weight loads
+    // issued up front. Only up to four window rows: from T = 8 the hoisting costs more than it
+    // hides (A263 w1: +35,8 %), and the register array grows with NT.
+    bool piped = false;
+    if (n_in == 4096 && mmvf_block_size(n_in) == 256) {
+        switch (n_tok) {
+            case 1: bf16_f32_mmvf_multi_pipe_kernel<256, 1, 8><<<(unsigned) n_out, 256, 0, st>>>(x, ldx, w, y, ldy); piped = true; break;
+            case 2: bf16_f32_mmvf_multi_pipe_kernel<256, 2, 8><<<(unsigned) n_out, 256, 0, st>>>(x, ldx, w, y, ldy); piped = true; break;
+            case 3: bf16_f32_mmvf_multi_pipe_kernel<256, 3, 8><<<(unsigned) n_out, 256, 0, st>>>(x, ldx, w, y, ldy); piped = true; break;
+            case 4: bf16_f32_mmvf_multi_pipe_kernel<256, 4, 8><<<(unsigned) n_out, 256, 0, st>>>(x, ldx, w, y, ldy); piped = true; break;
+            default: break;
+        }
+    }
+    if (!piped) {
 #define MAYA_MMVF_M(N) case N: \
     if (n_tok <= 4) bf16_f32_mmvf_multi_kernel<N, 4><<<(unsigned) n_out, N, 0, st>>>(x, ldx, w, y, ldy, (int) n_in, n_tok); \
     else bf16_f32_mmvf_multi_kernel<N, 8><<<(unsigned) n_out, N, 0, st>>>(x, ldx, w, y, ldy, (int) n_in, n_tok); break
@@ -148,6 +214,7 @@ void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, f
         MAYA_MMVF_M(160); MAYA_MMVF_M(192); MAYA_MMVF_M(224); MAYA_MMVF_M(256);
     }
 #undef MAYA_MMVF_M
+    }
     const cudaError_t result = cudaGetLastError();
     if (result != cudaSuccess)
         throw std::runtime_error(std::string("bf16_gemv_fp32_mmvf_multi launch: ") + cudaGetErrorString(result));

@@ -114,7 +114,7 @@ bool mla_wmma2_default();
 bool mla_decode_v70(const float* q_abs, const uint16_t* lat, const int* cells, int n_sel, int n_head, int kv_lora,
                     float scale, float* ctx, float* part, int part_cap, cudaStream_t s, bool lat_q8 = false);
 /// Absorbed MLA attention per token and head over the token's cells: ctx[t][h] = softmax(q_abs[t][h] . lat_c *
-/// scale) . lat_c.  kv_lora 512, n_head % 16 == 0.
+/// scale) . lat_c.  kv_lora 512, n_head >= 16 (a partial last head tile since A325: ceil grid, masked store).
 void mla_attn(const float* q_abs, const uint16_t* lat, const int* cells, const int* n_sel, int n_sel_max, int n_head,
               int kv_lora, float scale, int T, float* ctx, cudaStream_t s, bool lat_q8 = false);
 
