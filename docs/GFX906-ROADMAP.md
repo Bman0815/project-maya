@@ -502,7 +502,7 @@ valid.
   arithmetic itself (KL 5.02e-2 against the layer split, A311/A463), not the selector.
 
 Raw data: `run/kette/A624/{A624/w1.md, A624/w1/{bench_a624.py, window_a624.sh}, atlas/A624-w1.json}`,
-box `/root/a624/{ledger-a624.jsonl, raw/, stats-A2.txt, stats-A4.txt}`.
+local run archive `a624/{ledger-a624.jsonl, raw/, stats-A2.txt, stats-A4.txt}`.
 
 ---
 
@@ -1019,7 +1019,7 @@ same, so the effect should carry over), and one unexplained 3.2 % gap between th
 `production` line inside the SYNTH pair for `down<21>` (both rounds, same instantiation).
 
 Raw data: `run/kette/A464/{A464/w1.md, A464/w1/{map.json, patch_a464*.py, isa_a464.py, bench_a464.py,
-e2e_wait.sh, adopt_verify.sh}, atlas/A464-w1.json}`, box `/root/a464/`.
+e2e_wait.sh, adopt_verify.sh}, atlas/A464-w1.json}`, local run archive `a464/`.
 
 ## A687 — the A464 patch was never in the repo; it is now, and it pays on today's HEAD (−0.77 % AR)
 
@@ -1045,7 +1045,7 @@ build runs without `--save-temps`); the A464 table stands for the instantiation 
 948 → 441 instructions, 0 B scratch.
 
 Raw data: `run/kette/A687/{A687/w1.md, A687/w1/{patch_a687.py, a687-glm_fast.patch, bench_a687.py, data/, log/},
-atlas/A687-w1.json}`, box `/root/a687/`.
+atlas/A687-w1.json}`, local run archive `a687/`.
 
 
 ## The per-kernel budget, and what a share is worth (A671, 12 Dec)

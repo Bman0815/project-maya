@@ -53,7 +53,7 @@ trace-cuda2-chunk03.jsonl   3104   3103.503   -0.02   3103.5   696
 chunks outside 2 %: 0
 ```
 
-Run: `/home/bman/run/a105_pf_bench.py a032d 2 3520` against the production configuration (layer split
+Run: `a105_pf_bench.py a032d 2 3520` against the production configuration (layer split
 15,30; DPM high on all three cards; RAM-disk pack). Prompt 3,505 tokens → 3 chunks of 1,216/1,084 tokens
 per part.
 
