@@ -30,7 +30,17 @@ void mv_config(int r, int u, int wpb, int lds);
 // mla_split2 h<16|32|64>[l|x][v|e][c|o]); "original" the original kernels; nullptr the engine's env again.  false: no label
 bool dsa_score_config(const char* label);
 bool dsa_select_config(int on);   // A718: 0 the reference's one-block select, 1 the split one
+bool dsa_sel_prof(int on);        // A753: arm/disarm the final block's per-phase clock stamps
+bool dsa_sel_prof_read(unsigned long long* out);   // A753: the last call's 8 cycle deltas (0 entry, 1 zeroing, 2 count,
+                                                   // 3 scans, 4 gather, 5 rank, 6 tail, 7 unused)
+bool dsa_sel_wdump(unsigned long long* out, int n);   // A753: the coalesced final block's winner table (<= 512)
+bool dsa_sel_waux(int* out);                          // A753: its 16 per-wave counts and 16 prefixes
 bool mla_attn_config(const char* label);
+// A752: the take-two merge (mla_combine2_kernel, a block a head and 128 columns) on the live split kernel:
+// 0 the reference's one-block-a-head merge, 1 the take-two one
+bool mla_comb2_config(int on);
+// A752: the live split kernel's head pack (8/16/32/64 heads a block; 0/16 = the default)
+bool mla_vopt_hpb_config(int hpb);
 // 1: this device's code reduces across the VALU's lanes (the RDNA3 DPP butterfly), 0: through the shuffles, -1: unknown
 int lanes_kind(cudaStream_t s);
 // every lane's warp_sum, warp_sum_lanes, warp_max and warp_max_lanes of n_warps x 32 inputs (device pointers)

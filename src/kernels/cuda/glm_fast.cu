@@ -1007,77 +1007,6 @@ template<> __device__ __forceinline__ float dw<22>(const uint8_t* row, int kbx, 
     const int sumi = (sumi0 * ls0 + sumi1 * ls1 + (sumi0 + sumi1) / 2) / 4;
     return __half2float(bq2->d) * x.d * sumi;
 }
-#if defined(MAYA_USE_HIP)
-// A715 (14.12.): dw<22> aus vorgeladenen Feldern (q4 = qs-Wort, s4 = Vorzeichen-Wort, qh/scales = Bytes,
-// wd = __half2float(d)). Die Rechnung ist Zeile fuer Zeile dw<22>s; nur die Ladungen liegen beim Aufrufer,
-// damit die der naechsten k-Iteration waehrend dieser Dot unterwegs sein koennen.
-__device__ __forceinline__ float dw22_fields(int qs_packed, int signs_packed_32, int qh, int sc, float wd,
-                                             const XV& x, const uint32_t* tab) {
-    const uint8_t* qs = (const uint8_t*) &qs_packed;
-    const uint8_t* signs_packed_8 = (const uint8_t*) &signs_packed_32;
-    const int ls0 = sc & 0x0F;
-    const int ls1 = sc >> 4;
-    int sumi0 = 0, sumi1 = 0;
-#pragma unroll
-    for (int l0 = 0; l0 < 8; l0 += 2) {
-        const uint2 grid_pos = ((const uint2*) tab)[qs[l0 / 2] | ((qh << (8 - l0)) & 0x300)];
-        const uint4 sgn = hip_fast_signs(signs_packed_8[l0 / 2], false);
-        const int grid_l = (int) ((grid_pos.x ^ sgn.x) + sgn.y);
-        const int grid_h = (int) ((grid_pos.y ^ sgn.z) + sgn.w);
-        if (l0 < 4) {
-            sumi0 = __dp4a(grid_l, x.u[l0 + 0], sumi0);
-            sumi0 = __dp4a(grid_h, x.u[l0 + 1], sumi0);
-        } else {
-            sumi1 = __dp4a(grid_l, x.u[l0 + 0], sumi1);
-            sumi1 = __dp4a(grid_h, x.u[l0 + 1], sumi1);
-        }
-    }
-    const int sumi = (sumi0 * ls0 + sumi1 * ls1 + (sumi0 + sumi1) / 2) / 4;
-    return wd * x.d * sumi;
-}
-// rows_dot<22,NR> mit q4/s4 der naechsten k-Iteration in flight (Voraussetzung n_in == 4096, nb == 16, 4 Laeufe).
-__device__ int g_gu22_pf_d = 0;
-template<int NR>
-__device__ __forceinline__ void rows_dot_iq2s_pf(const uint8_t* const* rows, const block_q8_1* x, int lane,
-                                                 const uint32_t* tab, float* s) {
-    const int ki = lane & 7;                       // == (lane + 32 j) % 8 fuer alle vier Laeufe
-    float acc[NR];
-#pragma unroll
-    for (int r = 0; r < NR; ++r) acc[r] = 0.0f;
-    int kbx_n = lane >> 3;                         // kbx des ersten Laufs
-    int q4n[NR], s4n[NR];
-#pragma unroll
-    for (int r = 0; r < NR; ++r) {
-        const uint8_t* p = rows[r] + (size_t) kbx_n * sizeof(block_iq2_s);
-        q4n[r] = get_int_b2(p + 2, ki);
-        s4n[r] = get_int_b2(p + 2, 8 + ki);
-    }
-#pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        const int kbx = kbx_n;
-        int q4c[NR], s4c[NR];
-#pragma unroll
-        for (int r = 0; r < NR; ++r) { q4c[r] = q4n[r]; s4c[r] = s4n[r]; }
-        const XV xv = load_xv(x + kbx * (256 / 32) + ki);
-        if (j + 1 < 4) {                           // die naechste Iteration anwerfen, bevor gerechnet wird
-            kbx_n = (lane >> 3) + 4 * (j + 1);
-#pragma unroll
-            for (int r = 0; r < NR; ++r) {
-                const uint8_t* p = rows[r] + (size_t) kbx_n * sizeof(block_iq2_s);
-                q4n[r] = get_int_b2(p + 2, ki);
-                s4n[r] = get_int_b2(p + 2, 8 + ki);
-            }
-        }
-#pragma unroll
-        for (int r = 0; r < NR; ++r) {
-            const block_iq2_s* bq2 = (const block_iq2_s*) rows[r] + kbx;
-            acc[r] += dw22_fields(q4c[r], s4c[r], bq2->qh[ki], bq2->scales[ki], __half2float(bq2->d), xv, tab);
-        }
-    }
-#pragma unroll
-    for (int r = 0; r < NR; ++r) s[r] = warp_sum(acc[r]);
-}
-#endif
 template<> __device__ __forceinline__ float dw<21>(const uint8_t* row, int kbx, int iqs, const XV& x, const uint32_t* tab) {
     const block_iq3_s* bq3 = (const block_iq3_s*) row + kbx;
     const int2 qs_packed = make_int2(get_int_b2(bq3->qs, iqs + 0), get_int_b2(bq3->qs, iqs + 1));
@@ -1807,6 +1736,218 @@ __global__ void __launch_bounds__(256) mv_c14(const MAYA_GRID_CONSTANT MvBatch b
     if (live) {
         const float t = warp_sum(s);
         if (lane == 0) J.y[row] = mv_out(J.alpha, t, J.bias ? J.bias[row] : 0.0f);
+    }
+}
+
+// ---------------------------------------------------------------- A735: the whole-chunk body of the one-column Q6_K GEMV
+// A714 measured that the A688 rebuild (hoisted indices, nb==16 fast path, unroll 4) acts per form: -11.6/-13.3/
+// -12.1 % on nb >= 32, -4.6 % on the head form, but +23.2 % on nb = 6 (K = 1536) - because a SECOND dot loop in the
+// same kernel slows the general one down.  The answer is not an `if` in the kernel but a choice at the caller
+// (mv_c14_launch below): jobs are grouped by form, every launch runs ONE body.
+// For forms whose nb is a whole number of 16-block chunks the `bst < nb` staging guard and the `kend` clamp of the
+// live body are always true / always 16.  They go; the block order, the dp4a/fma sequence, the LDS record layout and
+// the warp reduction stay identical (bit-exact, SYNTH 0/0 on all six A671 forms, A735).
+template <int UNR>
+__global__ void __launch_bounds__(256) mv_c14_full(const MAYA_GRID_CONSTANT MvBatch b) {
+    __shared__ int sk_all;
+    const int tid0 = threadIdx.x;
+    if (tid0 == 0) sk_all = (b.skip != nullptr && *b.skip) ? 1 : 0;
+    __syncthreads();
+    if (sk_all) return;
+    const int bid = blockIdx.x;
+    int ji = 0;
+    while (ji < b.n - 1 && bid >= b.blk_end[ji]) ++ji;
+    const MvJob& J = b.j[ji];
+    const int blk0 = ji ? b.blk_end[ji - 1] : 0;
+    const int tid = tid0, lane = tid & 31, w = tid >> 5;
+    const int row = (bid - blk0) * MV_ROWS + w;
+
+    const bool live = row < J.n_out;
+    const int nb = J.n_in >> 8;
+    if ((nb & (kChunkBlocks - 1)) != 0) return;          // uniform: the caller only sends whole-chunk forms here
+    const block_q8_1* x = (const block_q8_1*) J.xq;
+    const int rowc = live ? row : 0;
+    const block_q6_K* wrow = (const block_q6_K*) ((const uint8_t*) J.w + (size_t) rowc * (size_t) nb * sizeof(block_q6_K));
+
+    __shared__ Rec rec[kChunkBlocks][32];
+
+    const int o = 4 * (lane >> 4) + ((lane & 15) >> 3);
+    const int qq = lane & 7;
+
+    float s = 0.0f;
+    for (int kb0 = 0; kb0 < nb; kb0 += kChunkBlocks) {
+        if (kb0) __syncthreads();                        // the previous chunk has been consumed
+#pragma unroll
+        for (int t = 0; t < kBlocksPerWarp; ++t) {       // no `bst < nb`: every chunk is full
+            const block_q8_1* xb = x + (kb0 + w + 8 * t) * 8;
+            Rec r;
+            r.u0 = ((const int*) xb[o].qs)[qq];
+            r.u1 = ((const int*) xb[o + 2].qs)[qq];
+            r.d0 = __low2float(xb[o].ds);
+            r.d1 = __low2float(xb[o + 2].ds);
+            rec[w + 8 * t][lane] = r;
+        }
+        __syncthreads();                                 // the records are visible to all 8 rows
+        if (live) {
+#pragma unroll UNR
+            for (int j = 0; j < kChunkBlocks; ++j) {     // no kend clamp: always 16
+                const Rec r = rec[j][lane];
+                const block_q6_K* wp = wrow + (kb0 + j);
+                const int vl = get_int_b2(wp->ql, lane);
+                const int vh = get_int_b2(wp->qh, 8 * (lane >> 4) + (lane & 7)) >> (2 * ((lane & 15) >> 3));
+                const int8_t* sc = wp->scales + 8 * (lane >> 4) + ((lane & 15) >> 2);
+                const int vil0 = vl & 0x0f0f0f0f;
+                const int vil1 = (vl >> 4) & 0x0f0f0f0f;
+                const int vih0 = (vh << 4) & 0x30303030;
+                const int vih1 = ((vh >> 4) << 4) & 0x30303030;
+                const int p0 = __dp4a(__vsubss4(vil0 | vih0, 0x20202020), r.u0, 0) * sc[0];
+                const int p1 = __dp4a(__vsubss4(vil1 | vih1, 0x20202020), r.u1, 0) * sc[4];
+                const float sumf = __fmaf_rn(r.d1, (float) p1, r.d0 * (float) p0);
+                s = __fmaf_rn(__half2float(wp->d), sumf, s);
+            }
+        }
+    }
+    if (live) {
+        const float t = warp_sum(s);
+        if (lane == 0) J.y[row] = mv_out(J.alpha, t, J.bias ? J.bias[row] : 0.0f);
+    }
+}
+
+// ---------------------------------------------------------------- A768: the nb == 16 body (K = 4096, one chunk)
+// A735 rejected the whole-chunk body for nb == 16 on DAUERLAST numbers (+2.1 % on 24576x4096, +4.5 % on the head).
+// A736 showed that regime runs 1.5x too slow and reorders forms; in the recovered one (>= 2000 us idle between
+// starts) the same class measures the other way round - A768 SYNTH, gap_us=2000, two processes, 5 rounds x 40
+// interleaved runs, parity bit-exact: Kopf 154880x4096 792.3 -> 761.1 us (-3.9/-4.0 %), 24576x4096 135.0 -> 129.1 us
+// (-4.4/-4.5 %), 12288x4096 73.0 -> 69.3 us (-5.0/-4.8 %).  `unroll 16` loses (+1.8/+4.4 %) - the 16 blocks want to be
+// pipelined four at a time, the full rollout makes the loop one dependency chain.
+// The body is the A735 whole-chunk body WITHOUT the chunk loop: nb == 16 is exactly one chunk, so the loop, its
+// `if (c) __syncthreads()`, the `(nb & 15)` guard and the `* nb` row stride all go, and unroll 4 spans the row.
+// Bit-exactness: same block order, same dp4a/fma expression, same LDS layout, same warp_sum.
+// Registers (A767 gate, .s of the bake-off): 38 VGPR / 0 scratch / LDS 8196 / 4 waves per SIMD; the live body has
+// 39 VGPR / 0 / 8196 / 4 in the same arm -> tier GUELTIG, occupancy class identical.
+__global__ void __launch_bounds__(256) mv_c14_n16(const MAYA_GRID_CONSTANT MvBatch b) {
+    __shared__ int sk_all;
+    const int tid0 = threadIdx.x;
+    if (tid0 == 0) sk_all = (b.skip != nullptr && *b.skip) ? 1 : 0;
+    __syncthreads();
+    if (sk_all) return;
+    const int bid = blockIdx.x;
+    int ji = 0;
+    while (ji < b.n - 1 && bid >= b.blk_end[ji]) ++ji;
+    const MvJob& J = b.j[ji];
+    const int blk0 = ji ? b.blk_end[ji - 1] : 0;
+    const int tid = tid0, lane = tid & 31, w = tid >> 5;
+    const int row = (bid - blk0) * MV_ROWS + w;
+
+    const bool live = row < J.n_out;
+    if ((J.n_in >> 8) != kChunkBlocks) return;          // uniform: the caller only sends nb == 16 here
+    const block_q8_1* x = (const block_q8_1*) J.xq;
+    const int rowc = live ? row : 0;
+    const block_q6_K* wrow = (const block_q6_K*) ((const uint8_t*) J.w + (size_t) rowc * (size_t) kChunkBlocks * sizeof(block_q6_K));
+
+    __shared__ Rec rec[kChunkBlocks][32];
+
+    const int o = 4 * (lane >> 4) + ((lane & 15) >> 3);
+    const int qq = lane & 7;
+
+    float s = 0.0f;
+#pragma unroll
+    for (int t = 0; t < kBlocksPerWarp; ++t) {           // one chunk: no guard, no second barrier
+        const block_q8_1* xb = x + (w + 8 * t) * 8;
+        Rec r;
+        r.u0 = ((const int*) xb[o].qs)[qq];
+        r.u1 = ((const int*) xb[o + 2].qs)[qq];
+        r.d0 = __low2float(xb[o].ds);
+        r.d1 = __low2float(xb[o + 2].ds);
+        rec[w + 8 * t][lane] = r;
+    }
+    __syncthreads();
+    if (live) {
+#pragma unroll 4
+        for (int j = 0; j < kChunkBlocks; ++j) {
+            const Rec r = rec[j][lane];
+            const block_q6_K* wp = wrow + j;
+            const int vl = get_int_b2(wp->ql, lane);
+            const int vh = get_int_b2(wp->qh, 8 * (lane >> 4) + (lane & 7)) >> (2 * ((lane & 15) >> 3));
+            const int8_t* sc = wp->scales + 8 * (lane >> 4) + ((lane & 15) >> 2);
+            const int vil0 = vl & 0x0f0f0f0f;
+            const int vil1 = (vl >> 4) & 0x0f0f0f0f;
+            const int vih0 = (vh << 4) & 0x30303030;
+            const int vih1 = ((vh >> 4) << 4) & 0x30303030;
+            const int p0 = __dp4a(__vsubss4(vil0 | vih0, 0x20202020), r.u0, 0) * sc[0];
+            const int p1 = __dp4a(__vsubss4(vil1 | vih1, 0x20202020), r.u1, 0) * sc[4];
+            const float sumf = __fmaf_rn(r.d1, (float) p1, r.d0 * (float) p0);
+            s = __fmaf_rn(__half2float(wp->d), sumf, s);
+        }
+    }
+    if (live) {
+        const float t = warp_sum(s);
+        if (lane == 0) J.y[row] = mv_out(J.alpha, t, J.bias ? J.bias[row] : 0.0f);
+    }
+}
+
+// A768 switch: MAYA_GLM_MV14_N16=1 routes the nb == 16 class (K = 4096: head x1 + ffn_gate+up x3 per token) here,
+// =2 only when the whole batch is nb == 16 (so no extra launch pass; measured after the mode-1 arm lost 0.5/0.9 %
+// on the production path, A768 E2E stage 2).
+static inline int mv14_n16_mode() {
+    static const int mode = []() {
+        const char* v = std::getenv("MAYA_GLM_MV14_N16");
+        return v != nullptr ? std::atoi(v) : 2;   // Default 2 = adoptiert (A768); 0 schaltet ihn ab
+    }();
+    return mode;
+}
+
+// the form classes of A735, decided on the HOST (never by an `if` in a kernel)
+static inline int a735_class(int n_in, bool n16_on) {
+    const int nb = n_in >> 8;
+    if ((nb & (kChunkBlocks - 1)) != 0) return 0;        // live body: not whole chunks
+    if (nb >= 48) return 1;                              // mv_c14_full<2>   (K = 12288/16384/...)
+    if (nb == 32) return 2;                              // mv_c14_full<4>   (K = 8192: 2 chunks, unroll 4 pays)
+    if (nb == 16 && n16_on) return 3;                    // A768: mv_c14_n16  (K = 4096, one chunk)
+    return 0;                                            // nb = 16 and below: live body (A735 SYNTH)
+}
+
+// one type-14 one-column batch through the body of its form; a batch of mixed forms becomes at most three launches
+static inline void mv_c14_launch(const MvJob* jobs, int m, const int* skip, bool nudge_on, cudaStream_t s) {
+    if (m <= 0) return;
+    // A768: mode 1 takes the nb == 16 class always, mode 2 only when the whole batch is nb == 16 (no extra pass)
+    const int n16_mode = mv14_n16_mode();
+    bool mixed0 = false;
+    for (int i = 1; i < m; ++i)
+        if (a735_class(jobs[i].n_in, false) != a735_class(jobs[0].n_in, false)) { mixed0 = true; break; }
+    const bool n16_on = n16_mode == 1 || (n16_mode == 2 && !mixed0);
+    const int cls_first = a735_class(jobs[0].n_in, n16_on);
+    bool mixed = false;
+    for (int i = 1; i < m; ++i)
+        if (a735_class(jobs[i].n_in, n16_on) != cls_first) { mixed = true; break; }
+    const int passes = mixed ? 4 : 1;
+    for (int pass = 0; pass < passes; ++pass) {
+        const int cls = mixed ? pass : cls_first;
+        MvBatch cb{};
+        cb.skip = skip;
+        int acc = 0, mm = 0;
+        for (int i = 0; i < m; ++i) {
+            if (a735_class(jobs[i].n_in, n16_on) != cls) continue;
+            cb.j[mm] = jobs[i];
+            acc += (jobs[i].n_out + MV_ROWS - 1) / MV_ROWS;
+            cb.blk_end[mm++] = acc;
+        }
+        if (mm == 0) continue;
+        cb.n = mm;
+        // A430: the nudged launch gets ONE spare block whose threads all exit through `live`
+        const unsigned g = (unsigned) a430_nudge_blocks(acc, nudge_on);
+        if (cls == 1)      mv_c14_full<2><<<g, 256, 0, s>>>(cb);
+        else if (cls == 2) mv_c14_full<4><<<g, 256, 0, s>>>(cb);
+        else if (cls == 3) {
+            static bool n16_traced = false;                  // liveness marker (A784: stdout was invisible)
+            if (!n16_traced) {
+                n16_traced = true;
+                std::fprintf(stderr, "[A768] mv_c14_n16 jobs=%d grid=%u n_in=%d n_out=%d\n",
+                             mm, g, cb.j[0].n_in, cb.j[0].n_out);
+            }
+            mv_c14_n16<<<g, 256, 0, s>>>(cb);
+        }
+        else               mv_c14<<<g, 256, 0, s>>>(cb);
     }
 }
 
@@ -3029,6 +3170,23 @@ __global__ void __launch_bounds__(HC_THREADS) hc_kernel(const MAYA_GRID_CONSTANT
 // dots every block can finish its own range - two grid barriers (the blocks are co-resident: 32 blocks, checked
 // at launch) instead of one block doing the whole tail.  Same arithmetic as hc_kernel.
 constexpr int HC2_EB = 128;
+// A757: hc3_kernel (EINZEILEN-Kern) laeuft mit 512 Threads = 16 Warps = 4 Wellen/SIMD je CU;
+// hc3_rows_kernel (gebatcht, Prod-Pfad) bleibt bei HC_THREADS, damit seine Co-Residenz-Rechnung
+// (n Zeilen x 32 Bloecke) unveraendert gilt.
+constexpr int HC3_THREADS = 512;
+// A757: dieselbe Blocksumme wie block_sum, aber mit ausdruecklicher Warp-Zahl - der 512-Thread-Block
+// muss die Summe ueber die ersten 8 Warps bilden, damit der Summenbaum der Live-Form erhalten bleibt
+// (Warps 8..15 tragen 0 bei, und x + 0.0f ist bit-gleich zu x).
+__device__ __forceinline__ float block_sumN(float v, float* sh, int nw) {
+    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
+    v = warp_sum(v);
+    __syncthreads();
+    if (lane == 0) sh[w] = v;
+    __syncthreads();
+    float t = 0.0f;
+    for (int i = 0; i < nw; ++i) t += sh[i];
+    return t;
+}
 __device__ __forceinline__ void grid_barrier(unsigned long long* ctr, unsigned int nb) {
     __syncthreads();
     if (threadIdx.x == 0) {
@@ -3177,30 +3335,40 @@ __device__ __forceinline__ float hc3_xor2(float v) { return __shfl_xor_sync(0xff
 __device__ __forceinline__ float hc3_xor4(float v) { return __shfl_xor_sync(0xffffffffu, v, 4); }
 __device__ __forceinline__ float hc3_xor8(float v) { return __shfl_xor_sync(0xffffffffu, v, 8); }
 #endif
+template<int NT, int MODE>
 __device__ __forceinline__ void hc3_block(const HcArgs& a, const unsigned int nb, const int b) {
     const int hc = 4;
     const int n_embd = a.n_embd;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int e0 = b * HC2_EB;
+    constexpr int NW = NT / 32;                      // Warps je Block (Live-Form: 8)
+    constexpr int ROWS = (HC_MIX + NW - 1) / NW;     // Mix-Zeilen je Warp (Live-Form: 3)
+    constexpr int NSUM = 8;                          // Warps in der Blocksumme: immer die Live-Form
     unsigned long long* ctr = (unsigned long long*) a.counter;
     __shared__ float sR[4][HC2_EB];
     __shared__ float sred[32];
     __shared__ float smix[HC_MIX + 1];
     __shared__ float s_pre[4];
     __shared__ float s_mixed[HC2_EB];
-    // the weights first: warp w owns mix rows w, w + 8, w + 16; per row and stream segment d a lane loads the 4 bf16
-    // values j = 4 * lane .. 4 * lane + 3 of [e0, e0 + 128)
-    uint2 wv[3][4];
+    // A757/MODE 1: r*r je Item-Index. Die Paarung sq[t] + sq[t + 2*HC2_EB] bildet danach exakt den
+    // Summenbaum der Live-Form (Thread t hielt dort die Items t und t + 2*HC2_EB), also bit-gleich.
+    __shared__ float sq[MODE ? 4 * HC2_EB : 1];
+    // the weights first: warp w owns mix rows w, w + NW, w + 2*NW ...; per row and stream segment d a
+    // lane loads the 4 bf16 values j = 4 * lane .. 4 * lane + 3 of [e0, e0 + 128)
+    uint2 wv[ROWS][4];
 #pragma unroll
-    for (int r = 0; r < 3; ++r) {
-        const int m = warp + 8 * r;
+    for (int r = 0; r < ROWS; ++r) {
+        const int m = warp + NW * r;
+        if constexpr (ROWS * NW != HC_MIX) {
+            if (m >= HC_MIX) continue;
+        }
         const uint16_t* wr = a.w_fn + (size_t) m * (hc * n_embd) + e0 + 4 * lane;
 #pragma unroll
         for (int d = 0; d < 4; ++d) wv[r][d] = *(const uint2*) (wr + (size_t) d * n_embd);
     }
     // R_new for this block's 4 x 128 values (thread t: stream t / 64... two values per thread)
     float ss = 0.0f;
-    for (int i = tid; i < 4 * HC2_EB; i += HC_THREADS) {
+    for (int i = tid; i < 4 * HC2_EB; i += NT) {
         const int d = i / HC2_EB, j = i - d * HC2_EB, e = e0 + j;
         float r;
         if (a.block_out != nullptr) {
@@ -3212,13 +3380,24 @@ __device__ __forceinline__ void hc3_block(const HcArgs& a, const unsigned int nb
             r = a.R_old[d * n_embd + e];
         }
         sR[d][j] = r;
-        ss += r * r;
+        if constexpr (MODE == 0) {
+            ss += r * r;
+        } else {
+            sq[i] = r * r;
+        }
+    }
+    if constexpr (MODE != 0) {
+        __syncthreads();
+        if (tid < 2 * HC2_EB) ss = sq[tid] + sq[tid + 2 * HC2_EB];
     }
     __syncthreads();
     float* part = a.part;   // [m][block]: 25 rows of nb partials (the 25th: the sum of squares)
 #pragma unroll
-    for (int r = 0; r < 3; ++r) {
-        const int m = warp + 8 * r;
+    for (int r = 0; r < ROWS; ++r) {
+        const int m = warp + NW * r;
+        if constexpr (ROWS * NW != HC_MIX) {
+            if (m >= HC_MIX) continue;
+        }
         float acc = 0.0f;
 #pragma unroll
         for (int d = 0; d < 4; ++d) {
@@ -3230,11 +3409,11 @@ __device__ __forceinline__ void hc3_block(const HcArgs& a, const unsigned int nb
         acc = warp_sum(acc);
         if (lane == 0) part[(size_t) m * nb + b] = acc;
     }
-    ss = block_sum(ss, sred);
+    ss = block_sumN(ss, sred, NSUM);
     if (tid == 0) part[(size_t) HC_MIX * nb + b] = ss;
     grid_barrier(ctr, nb);
-    // the 25 totals: warp w reduces rows w, w + 8, w + 16 (and warp 0 row 24), one partial per lane
-    for (int m = warp; m < HC_MIX + 1; m += 8) {
+    // the 25 totals: warp w reduces rows w, w + NW, ... one partial per lane
+    for (int m = warp; m < HC_MIX + 1; m += NW) {
         const float v = lane < (int) nb ? __ldcg(&part[(size_t) m * nb + lane]) : 0.0f;
         const float t = warp_sum(v);
         if (lane == 0) smix[m] = t;
@@ -3258,7 +3437,7 @@ __device__ __forceinline__ void hc3_block(const HcArgs& a, const unsigned int nb
         s_mixed[tid] = acc;
         ss2 = acc * acc;
     }
-    ss2 = block_sum(ss2, sred);
+    ss2 = block_sumN(ss2, sred, NSUM);
     float* part2 = a.part + (size_t) (HC_MIX + 1) * nb;
     if (tid == 0) part2[b] = ss2;
     grid_barrier(ctr, nb);
@@ -3273,10 +3452,11 @@ __device__ __forceinline__ void hc3_block(const HcArgs& a, const unsigned int nb
     // the 16 gate values feed a.comb only, and nobody in this block reads it: it is the input of the NEXT hc
     // call. So the recursion (entry + a.iters - 1 rounds of 2 IEEE divisions on 16 lanes) leaves the path
     // between the two grid barriers, where it ran in all 32 blocks, and runs once (b == 0) after the second
-    // barrier on warp 7, which the 128-value norm/q8 tail on warps 0..3 leaves idle. Full-warp shuffles over
-    // lanes 0..15 as before, distances 1/2/4/8, same divisions in the same order: one writer instead of 32
-    // identical ones, and no barrier, atomic or spin is added or moved.
-    if (warp == 7 && b == 0) {
+    // barrier on the LAST warp (live: warp 7 of 8, A757/MODE 1: warp 15 of 16), which the 128-value norm/q8
+    // tail on the first four warps leaves idle. Full-warp shuffles over lanes 0..15 as before, distances
+    // 1/2/4/8, same divisions in the same order: one writer instead of 32 identical ones, and no barrier,
+    // atomic or spin is added or moved.
+    if (warp == NW - 1 && b == 0) {
         const int l = lane & 15, d = l >> 2, s = l & 3;
         float c = smix[2 * hc + d + hc * s] * inv * a.w_scale[2] + a.w_base[2 * hc + d + hc * s];
         float mx = fmaxf(c, hc3_xor4(c));
@@ -3301,8 +3481,8 @@ __device__ __forceinline__ void hc3_block(const HcArgs& a, const unsigned int nb
         if (lane < 16) a.comb[d * hc + s] = c;
     }
 }
-__global__ void __launch_bounds__(HC_THREADS) hc3_kernel(const MAYA_GRID_CONSTANT HcArgs a) {
-    hc3_block(a, gridDim.x, blockIdx.x);   // 32 blocks
+__global__ void __launch_bounds__(HC3_THREADS) hc3_kernel(const MAYA_GRID_CONSTANT HcArgs a) {
+    hc3_block<HC3_THREADS, 1>(a, gridDim.x, blockIdx.x);   // 32 blocks, 16 warps (A757)
 }
 // MAYA_GLM_ROWS_BATCH: the rows of a batched decode step in one launch - row y's blocks are hc3_kernel's for its
 // args (its own partials and barrier counter): the same block function, so each row's arithmetic is meant to be the
@@ -3311,7 +3491,7 @@ struct HcBatch {
     HcArgs a[kMaxMvNt];
 };
 __global__ void __launch_bounds__(HC_THREADS) hc3_rows_kernel(const MAYA_GRID_CONSTANT HcBatch rb) {
-    hc3_block(rb.a[blockIdx.y], gridDim.x, blockIdx.x);
+    hc3_block<HC_THREADS, 0>(rb.a[blockIdx.y], gridDim.x, blockIdx.x);   // Live-Form, unveraendert
 }
 
 __global__ void hc_post_kernel(const float* __restrict__ block_out, const float* __restrict__ R_old,
@@ -3944,19 +4124,27 @@ __device__ __forceinline__ void dsa_select_block(const float* __restrict__ score
 // ties come out bit-identical, and the final block runs the reference's steps 2 and 3 (chunk counts, scans, the
 // winners in pool order, the descending bitonic sort) unchanged - so the cells are the reference's bits.
 struct SelScratch {
-    unsigned hist[2][256];
+    unsigned hist[2][2048];   // A787: 2048 bins for the 11-bit passes (the 8-bit ones use the first 256)
     unsigned pre[2][4];   // [0] prefix, [1] mask, [2] need, [3] unused
     unsigned cut[2];      // the last pass's prefix, and how many of its ties are still to take
     unsigned counter;     // the per-pass ticket (the last block resets it)
+    unsigned prof_on;             // A753: 1 = the final block stamps its phases into prof[] (bench only)
+    unsigned long long prof[8];   // A753: clock64 deltas (cycles) of the final block's phases
+    unsigned long long wdump[512];   // A753: the coalesced final block's winner table, for the bench's comparison
+    int waux[96];   // A753: the per-wave counts [0,16), prefixes [16,32), the gather's own running totals [32,48),
+                    // the first tile's ballot and lane mask at lane 0 and 40 [48,52)
 };
 
+template<int BINS>   // 256 the eight-bit pass, 2048 the eleven-bit one - the last block's scan turns parallel
 __global__ void __launch_bounds__(256) sel_hist_kernel(const float* __restrict__ score, int n_vis,
                                                        const unsigned* __restrict__ pre_in, unsigned a_prefix,
                                                        unsigned a_mask, int a_need, unsigned* __restrict__ hist_cur,
                                                        unsigned* __restrict__ hist_next,
                                                        unsigned* __restrict__ pre_out, unsigned* __restrict__ cut,
-                                                       unsigned* __restrict__ counter, int shift) {
-    __shared__ unsigned s_h[256];
+                                                       unsigned* __restrict__ counter, int shift,
+                                                       int serial = 0) {
+    __shared__ unsigned s_h[BINS];
+    __shared__ unsigned s_t[256], s_rev[256];
     __shared__ int s_last;
     const int tid = threadIdx.x;
     unsigned prefix = a_prefix, mask = a_mask;
@@ -3966,17 +4154,18 @@ __global__ void __launch_bounds__(256) sel_hist_kernel(const float* __restrict__
         mask = pre_in[1];
         need = (int) pre_in[2];
     }
-    s_h[tid] = 0u;
+    for (int i = tid; i < BINS; i += 256) s_h[i] = 0u;
     __syncthreads();
     const int nb = (n_vis + gridDim.x - 1) / gridDim.x;   // a contiguous chunk a block (the reference's chunking of
     const int lo = min(n_vis, (int) blockIdx.x * nb);     // its per-thread runs, one level up)
     const int hi = min(n_vis, lo + nb);
     for (int i = lo + tid; i < hi; i += blockDim.x) {
         const unsigned k = maya::kernels::dsa::score_key(score[i]);
-        if ((k & mask) == prefix) atomicAdd(&s_h[(k >> shift) & 255u], 1u);
+        if ((k & mask) == prefix) atomicAdd(&s_h[(k >> shift) & (BINS - 1u)], 1u);
     }
     __syncthreads();
-    if (s_h[tid]) atomicAdd(&hist_cur[tid], s_h[tid]);
+    for (int i = tid; i < BINS; i += 256)
+        if (s_h[i]) atomicAdd(&hist_cur[i], s_h[i]);
     __threadfence();
     __syncthreads();
     if (tid == 0) {
@@ -3985,26 +4174,70 @@ __global__ void __launch_bounds__(256) sel_hist_kernel(const float* __restrict__
     }
     __syncthreads();
     if (!s_last) return;
-    s_h[tid] = hist_cur[tid];
+    for (int i = tid; i < BINS; i += 256) s_h[i] = hist_cur[i];
     __syncthreads();
-    if (tid == 0) {   // the reference's descending scan over the 256 bins
-        for (int b = 255; b >= 0; --b) {
-            const int c = (int) s_h[b];
-            if (c >= need) {
-                pre_out[0] = prefix | ((unsigned) b << shift);
-                pre_out[1] = mask | (255u << shift);
-                pre_out[2] = (unsigned) need;
-                break;
+    if (serial != 0) {   // A787 control: the pre-A787 walk, thread 0 down the bins (measured: 12 us a pass)
+        if (tid == 0) {
+            int need0 = need;
+            for (int b = BINS - 1; b >= 0; --b) {
+                const int c = (int) s_h[b];
+                if (c >= need0) {
+                    pre_out[0] = prefix | ((unsigned) b << shift);
+                    pre_out[1] = mask | ((unsigned) (BINS - 1) << shift);
+                    pre_out[2] = (unsigned) need0;
+                    if (shift == 0) {
+                        cut[0] = pre_out[0];
+                        cut[1] = pre_out[2];
+                    }
+                    break;
+                }
+                need0 -= c;
             }
-            need -= c;
         }
-        if (shift == 0) {   // the last pass: the cut-off key itself and its ties
-            cut[0] = pre_out[0];
-            cut[1] = pre_out[2];
+        __syncthreads();
+        for (int i = tid; i < BINS; i += 256) hist_next[i] = 0u;
+        return;
+    }
+    // the reference's descending scan over the bins, one thread a range of them and the ranges' suffix sums in LDS
+    constexpr int B = BINS / 256 > 0 ? BINS / 256 : 1;
+    {
+        int a = 0;
+        for (int j = 0; j < B; ++j) a += (int) s_h[tid * B + j];
+        s_t[tid] = (unsigned) a;
+    }
+    __syncthreads();
+    s_rev[tid] = s_t[tid];   // the reverse inclusive scan: s_rev[t] = sum of s_t[t..255]
+    __syncthreads();
+    for (int off = 1; off < 256; off <<= 1) {   // a descending Hillis-Steele scan
+        unsigned v = 0u;
+        if (tid + off < 256) v = s_rev[tid + off];
+        __syncthreads();
+        s_rev[tid] += v;
+        __syncthreads();
+    }
+    if (tid < 256) {
+        const int above = tid + 1 < 256 ? (int) s_rev[tid + 1] : 0;   // the bins strictly above this range
+        int rem = need - above;
+        if (rem > 0 && rem <= (int) s_t[tid]) {
+            for (int j = B - 1; j >= 0; --j) {
+                const int b = tid * B + j;
+                const int c = (int) s_h[b];
+                if (c >= rem) {
+                    pre_out[0] = prefix | ((unsigned) b << shift);
+                    pre_out[1] = mask | ((unsigned) (BINS - 1) << shift);
+                    pre_out[2] = (unsigned) rem;
+                    if (shift == 0) {   // the last pass: the cut-off key itself and its ties
+                        cut[0] = pre_out[0];
+                        cut[1] = pre_out[2];
+                    }
+                    break;
+                }
+                rem -= c;
+            }
         }
     }
     __syncthreads();
-    hist_next[tid] = 0u;
+    for (int i = tid; i < BINS; i += 256) hist_next[i] = 0u;
 }
 
 __global__ void __launch_bounds__(1024) sel_final_kernel(const float* __restrict__ score, int n_vis, int kpool,
@@ -4014,9 +4247,26 @@ __global__ void __launch_bounds__(1024) sel_final_kernel(const float* __restrict
     __shared__ int s_gt[NT], s_eq[NT];
     __shared__ unsigned long long s_win[NT];
     const int tid = threadIdx.x;
+    // A753: phase stamps (bench only, prof_on == 0 in the engine -> a uniform branch, no sync executed)
+    unsigned long long* pf = const_cast<unsigned long long*>(sc->prof);
+    const bool pr = sc->prof_on != 0u;
+    unsigned long long t_prev = 0ull;
+    auto mark = [&](int slot) {
+        if (pr) {
+            __syncthreads();
+            if (tid == 0) {
+                const unsigned long long t = clock64();
+                pf[slot] = t - t_prev;
+                t_prev = t;
+            }
+            __syncthreads();
+        }
+    };
+    mark(0);
     for (int i = tid; i < n_sel; i += NT) cells[i] = -1;
     const unsigned cut = sc->cut[0];
     const int need_eq = (int) sc->cut[1];
+    mark(1);   // 0: entry->zeroed cells, 1: ->cut/need read (the zeroing loop)
     // select_top_pools' step 2: the winners in pool order (the same chunks as the reference's)
     const int chunk = (n_vis + NT - 1) / NT;
     const int lo = min(n_vis, tid * chunk), hi = min(n_vis, lo + chunk);
@@ -4029,6 +4279,7 @@ __global__ void __launch_bounds__(1024) sel_final_kernel(const float* __restrict
     s_gt[tid] = gt;
     s_eq[tid] = eq;
     __syncthreads();
+    mark(2);   // 2: the counting pass over n_vis
     for (int off = 1; off < NT; off <<= 1) {   // inclusive scans of both counts
         int a = 0, b = 0;
         if (tid >= off) {
@@ -4040,6 +4291,7 @@ __global__ void __launch_bounds__(1024) sel_final_kernel(const float* __restrict
         s_eq[tid] += b;
         __syncthreads();
     }
+    mark(3);   // 3: the two Hillis-Steele scans (10 rounds, 20 block syncs)
     const int n_gt = s_gt[NT - 1];   // == top - need_eq
     int og = s_gt[tid] - gt, oe = s_eq[tid] - eq;
     for (int i = lo; i < hi; ++i) {
@@ -4056,6 +4308,7 @@ __global__ void __launch_bounds__(1024) sel_final_kernel(const float* __restrict
     // (key << 32 | ~index) orders exactly as the reference's bitonic does (score descending, ties by the lower pool
     // index) - so `top` independent counting loops of `top` steps replace the 45 block-wide bitonic rounds.
     __syncthreads();
+    mark(4);   // 4: the gather pass (second full read of n_vis)
     if (tid < top) {
         const unsigned long long w = s_win[tid];
         int rank = 0;
@@ -4064,6 +4317,684 @@ __global__ void __launch_bounds__(1024) sel_final_kernel(const float* __restrict
         for (int m = 0; m < kpool; ++m) cells[rank * kpool + m] = p * kpool + m;
     }
     __syncthreads();
+    mark(5);   // 5: the O(top^2) rank loop and the cells writes
+    if (tid == 0) {   // the tail, as the reference's
+        for (int m = 0; m < kpool - 1; ++m) {
+            const int cell = n_vis * kpool + m;
+            if (cell <= pos) cells[top * kpool + m] = cell;
+        }
+    }
+    mark(6);   // 6: the tail
+}
+
+// ---------------------------------------------------------------- A753: the final block, coalesced
+// A718's final block was one 1024-thread block whose two passes read the scores with a contiguous RUN per thread:
+// adjacent lanes sit 4 * chunk bytes apart, so every 4-byte load is its own 32-byte sector (8x the traffic, ~32.6k
+// sectors a pass) - measured 52.5k cycles a pass at n_vis 32599, 79 % of the block's 133k cycles.  Here a GROUP owns a
+// contiguous chunk and steps through it 32 lanes at a time, so one instruction covers 128 contiguous bytes (4
+// sectors), while the winners still come out in pool order (chunk ascending, then the tile's lane ascending) - the
+// ballot's low-lane popcount IS that order.  The cells are therefore the reference's bits.
+// MEASURED (15.12., this binary): __ballot_sync reports ONE 32-LANE HALF of the wave here - with a 64-lane ballot the
+// gather counted half of what the count pass had counted (w00: 18 gathered against 34 counted) and the winner slots
+// collided (188 duplicates in the table).  So the groups are 32 lanes wide and the positions come from the low 32
+// bits, which is right in both readings.
+__device__ __forceinline__ int lane_pop(unsigned m, int l) {   // how many of the 32 lanes below l are set
+    return (int) __popc(m & ((1u << l) - 1u));
+}
+
+template<int RANKMODE>   // 0 the counting rank (one thread a winner), 1 the same over two threads, 2 the reference's bitonic
+__global__ void __launch_bounds__(1024) sel_final_w_kernel(const float* __restrict__ score, int n_vis, int kpool,
+                                                           int top, int n_sel, int pos, int* __restrict__ cells,
+                                                           const SelScratch* __restrict__ sc) {
+    constexpr int NT = 1024, LG = 32, NG = NT / LG;   // 32 groups, a half wave each
+    __shared__ int s_gt[NG], s_eq[NG], s_og[NG], s_oe[NG], s_tie[1];
+    __shared__ int s_cg[NT], s_ce[NT];
+    __shared__ int s_pool[NT];   // A753: the winners' pools in rank order (the coalesced cells write)
+    __shared__ unsigned long long s_win[NT];
+    const int tid = threadIdx.x, l = tid & (LG - 1), g = tid >> 5;
+    const bool pr = sc->prof_on != 0u;
+    unsigned long long tk = 0ull, ts = 0ull, tg = 0ull;
+    if (pr) {
+        __syncthreads();
+        if (tid == 0) tk = clock64();   // (the stamps land in waux[64..67], cycles)
+    }
+    for (int i = tid; i < n_sel; i += NT) cells[i] = -1;
+    const unsigned cut = sc->cut[0];
+    const int need_eq = (int) sc->cut[1];
+    const int cb = ((n_vis + NG * LG - 1) / (NG * LG)) * LG;   // a group's contiguous chunk, whole 32-lane tiles
+    const int base = g * cb, end = min(n_vis, base + cb), nt = cb / LG;   // every lane runs the same count
+    int gt = 0, eq = 0;
+    for (int j = 0; j < nt; ++j) {   // (no lane leaves early: a ballot must not see half a wave)
+        const int i = base + j * LG + l;
+        const unsigned k = i < end ? maya::kernels::dsa::score_key(score[i]) : 0u;
+        gt += k > cut;
+        eq += k == cut;
+    }
+    if (pr) {
+        __syncthreads();
+        if (tid == 0) {
+            ts = clock64();
+            const_cast<int*>(sc->waux)[64] = (int) (ts - tk);
+        }
+    }
+    s_cg[tid] = gt;
+    s_ce[tid] = eq;
+    __syncthreads();
+    if (tid < NG) {   // the groups' totals (one thread a group: 32 LDS reads, no wave shuffle)
+        int a = 0, b = 0;
+        for (int i = 0; i < LG; ++i) {
+            a += s_cg[tid * LG + i];
+            b += s_ce[tid * LG + i];
+        }
+        s_gt[tid] = a;
+        s_eq[tid] = b;
+    }
+    __syncthreads();
+    if (tid == 0) {   // the groups' exclusive prefixes, and the start of the ties in s_win
+        int a = 0, b = 0;
+        for (int w = 0; w < NG; ++w) {
+            s_og[w] = a;
+            s_oe[w] = b;
+            a += s_gt[w];
+            b += s_eq[w];
+        }
+        s_tie[0] = a;   // == top - need_eq
+    }
+    __syncthreads();
+    if (pr) {
+        __syncthreads();
+        if (tid == 0) {
+            tg = clock64();
+            int* wx = const_cast<int*>(sc->waux);
+            wx[65] = (int) (tg - ts);   // the group totals + prefixes
+        }
+    }
+    // the winners in pool order: the group's chunk, then the tile's lane order
+    const int n_gt = s_tie[0];
+    int ogi = s_og[g], oei = s_oe[g];
+    for (int j = 0; j < nt; ++j) {
+        const int i = base + j * LG + l;
+        const unsigned k = i < end ? maya::kernels::dsa::score_key(score[i]) : 0u;
+        const unsigned mg = (unsigned) __ballot_sync((unsigned long long) -1, k > cut);
+        const unsigned me = (unsigned) __ballot_sync((unsigned long long) -1, k == cut);
+        if (k > cut) {
+            s_win[ogi + lane_pop(mg, l)] = ((unsigned long long) k << 32) | (unsigned long long) (~(unsigned) i);
+        } else if (k == cut) {
+            const int oe = oei + lane_pop(me, l);
+            if (oe < need_eq)   // the first `need_eq` ties in pool order, as the reference's
+                s_win[n_gt + oe] = ((unsigned long long) k << 32) | (unsigned long long) (~(unsigned) i);
+        }
+        ogi += (int) __popc(mg);
+        oei += (int) __popc(me);
+    }
+    __syncthreads();
+    if (pr && tid == 0) {
+        int* wx = const_cast<int*>(sc->waux);
+        wx[66] = (int) (clock64() - tg);   // the gather pass
+    }
+    if (pr) {   // A753 diagnosis: the winner table and the cut the kernel worked from
+        unsigned long long* wd = const_cast<unsigned long long*>(sc->wdump);
+        for (int i = tid; i < top; i += NT) wd[i] = s_win[i];
+        int* wx = const_cast<int*>(sc->waux);
+        for (int i = tid; i < 2 * NG; i += NT) wx[i] = i < NG ? s_gt[i] : s_og[i - NG];
+        wx[32 + g] = ogi;
+        unsigned long long* pf = const_cast<unsigned long long*>(sc->prof);
+        if (tid == 0) {
+            pf[0] = cut;
+            pf[1] = (unsigned long long) need_eq;
+            pf[2] = (unsigned long long) n_gt;
+            pf[3] = (unsigned long long) nt;
+            pf[4] = (unsigned long long) cb;
+            pf[5] = (unsigned long long) (unsigned) s_gt[0];
+            pf[6] = (unsigned long long) (unsigned) s_og[NG - 1];
+            pf[7] = (unsigned long long) (unsigned) (s_og[NG - 1] + s_gt[NG - 1]);
+        }
+    }
+    // A718's ranks WITHOUT a sort: a winner's rank is the number of winners that outrank it, and the packed key
+    // (key << 32 | ~index) orders exactly as the reference's bitonic does.  RANK2: two threads a winner (each half of
+    // the winner table, combined with a lane shuffle) - the same integer, the loop halved.
+    if (RANKMODE == 2) {   // the reference's descending bitonic sort over the winners (padded with the smallest value)
+        int n2 = 1;
+        while (n2 < top) n2 <<= 1;
+        for (int i = top + tid; i < n2; i += NT) s_win[i] = 0ull;
+        __syncthreads();
+        for (int size = 2; size <= n2; size <<= 1)
+            for (int stride = size >> 1; stride > 0; stride >>= 1) {
+                for (int i = tid; i < n2; i += NT) {
+                    const int j = i ^ stride;
+                    if (j > i) {
+                        const unsigned long long a = s_win[i], b = s_win[j];
+                        if ((i & size) == 0 ? a < b : a > b) {
+                            s_win[i] = b;
+                            s_win[j] = a;
+                        }
+                    }
+                }
+                __syncthreads();
+            }
+        for (int r = tid; r < top; r += NT) {
+            const int p = (int) ~(unsigned) (s_win[r] & 0xffffffffull);
+            for (int m = 0; m < kpool; ++m) cells[r * kpool + m] = p * kpool + m;
+        }
+    } else if (RANKMODE == 1) {
+        for (int t0 = 0; t0 < 2 * top; t0 += NT) {
+            const int t = t0 + tid, q0 = t >> 1, half = t & 1;
+            const bool act = t < 2 * top;
+            const unsigned long long w = act ? s_win[q0] : 0ull;
+            const int lo = half ? top - top / 2 : 0, hi = half ? top : top - top / 2;
+            int rank = 0;
+            if (act)
+                for (int q = lo; q < hi; ++q) rank += s_win[q] > w;
+            rank += __shfl_xor_sync((unsigned long long) -1, rank, 1);   // the pair holds the two halves
+            if (act && half == 0) {
+                const int p = (int) ~(unsigned) (w & 0xffffffffull);
+                for (int m = 0; m < kpool; ++m) cells[rank * kpool + m] = p * kpool + m;
+            }
+        }
+    } else if (RANKMODE == 4) {   // the counting rank, then the cells in rank order: one coalesced write pass
+        if (tid < top) {
+            const unsigned long long w = s_win[tid];
+            int rank = 0;
+            for (int q = 0; q < top; ++q) rank += s_win[q] > w;
+            s_pool[rank] = (int) ~(unsigned) (w & 0xffffffffull);
+        }
+        __syncthreads();
+        for (int i = tid; i < top * kpool; i += NT) {
+            const int r = i / kpool;
+            cells[i] = s_pool[r] * kpool + (i - r * kpool);   // consecutive threads, consecutive cells
+        }
+    } else if (RANKMODE == 3) {   // the counting rank with eight loads in flight (the plain loop is LDS-latency bound)
+        if (tid < top) {
+            const unsigned long long w = s_win[tid];
+            int r0 = 0, r1 = 0, r2 = 0, r3 = 0, r4 = 0, r5 = 0, r6 = 0, r7 = 0;
+            int q = 0;
+            for (; q + 8 <= top; q += 8) {
+                const unsigned long long a0 = s_win[q], a1 = s_win[q + 1], a2 = s_win[q + 2], a3 = s_win[q + 3];
+                const unsigned long long a4 = s_win[q + 4], a5 = s_win[q + 5], a6 = s_win[q + 6], a7 = s_win[q + 7];
+                r0 += a0 > w;
+                r1 += a1 > w;
+                r2 += a2 > w;
+                r3 += a3 > w;
+                r4 += a4 > w;
+                r5 += a5 > w;
+                r6 += a6 > w;
+                r7 += a7 > w;
+            }
+            int rank = r0 + r1 + r2 + r3 + r4 + r5 + r6 + r7;
+            for (; q < top; ++q) rank += s_win[q] > w;
+            const int p = (int) ~(unsigned) (w & 0xffffffffull);
+            for (int m = 0; m < kpool; ++m) cells[rank * kpool + m] = p * kpool + m;
+        }
+    } else {
+        if (tid < top) {
+            const unsigned long long w = s_win[tid];
+            int rank = 0;
+            for (int q = 0; q < top; ++q) rank += s_win[q] > w;
+            const int p = (int) ~(unsigned) (w & 0xffffffffull);
+            for (int m = 0; m < kpool; ++m) cells[rank * kpool + m] = p * kpool + m;
+        }
+    }
+    __syncthreads();
+    if (pr && tid == 0) {
+        int* wx = const_cast<int*>(sc->waux);
+        wx[67] = (int) (clock64() - tg - (long long) wx[66]);   // the rank step and the cells writes
+    }
+    if (tid == 0) {   // the tail, as the reference's
+        for (int m = 0; m < kpool - 1; ++m) {
+            const int cell = n_vis * kpool + m;
+            if (cell <= pos) cells[top * kpool + m] = cell;
+        }
+    }
+}
+
+// ---------------------------------------------------------------- A787: the whole select in ONE launch
+// A718 split the reference's four radix passes over the card's CUs, but a pass is ~19 us of launch and 0.7 us of
+// reads at the 131K point - A753 measured the four launches at 77.3 us of its 115.4 us select.  Here the four
+// 8-bit passes run in ONE 1024-thread block: a 256-bin LDS histogram, a __syncthreads in place of the per-pass
+// global histogram and its atomic ticket, and the cut-off key handed straight to the final block's code, which
+// follows in the same kernel (FUSEALL=1) or as its own launch (FUSEALL=0 - the A753 control arm).
+// Mechanically the port of LianHe-BI/dual-mi50-strata-x99@9a91bf051 Wave 5 D2 (qsa_select.cu: the radix inside one
+// block, atomic-free ballot collection, popcount-prefix emit).  Our key, our 8-bit passes and the reference's tie
+// rule stay, so the cells are the reference's bits; the gather keeps A753's proven 32-lane group form (a 64-lane
+// __ballot reports one half-wave in this tree, MAYA_HIP_WAVE64=1).
+template<int FUSEALL>   // 0 the radix passes only (the A753 final block follows as its own launch), 1 the whole select
+__global__ void __launch_bounds__(1024) sel_r11_kernel(const float* __restrict__ score, int n_vis, int kpool, int top,
+                                                       int n_sel, int pos, int* __restrict__ cells,
+                                                       SelScratch* __restrict__ sc) {
+    constexpr int NT = 1024, LG = 32, NG = NT / LG;   // 32 groups, a half wave each (as A753)
+    __shared__ unsigned s_h[256];
+    __shared__ unsigned s_pre[2];   // the pass's prefix and mask (thread 0 owns them, the block reads them)
+    __shared__ int s_need;
+    __shared__ int s_gt[NG], s_eq[NG], s_og[NG], s_oe[NG], s_tie[1], s_pool[NT];
+    __shared__ int s_cg[NT], s_ce[NT];
+    __shared__ unsigned long long s_win[NT];
+    const int tid = threadIdx.x, l = tid & (LG - 1), g = tid >> 5;
+    const bool pr = sc->prof_on != 0u;
+    unsigned long long t0 = 0ull, t1 = 0ull;
+    if (pr) {   // (the four passes' joint cost lands in prof[6], the final block's own phases in prof[0..5])
+        if (tid == 0) t0 = clock64();
+    }
+    if (tid == 0) {
+        s_pre[0] = 0u;
+        s_pre[1] = 0u;
+        s_need = top;
+    }
+    for (int i = tid; i < n_sel; i += NT) cells[i] = -1;
+    __syncthreads();
+    // R: the four 8-bit passes, one LDS histogram - the reference's descending 256-bin scan after each
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        if (tid < 256) s_h[tid] = 0u;
+        __syncthreads();
+        const unsigned prefix = s_pre[0], mask = s_pre[1];
+        for (int i = tid; i < n_vis; i += NT) {
+            const unsigned k = maya::kernels::dsa::score_key(score[i]);
+            if ((k & mask) == prefix) atomicAdd(&s_h[(k >> shift) & 255u], 1u);
+        }
+        __syncthreads();
+        if (tid == 0) {
+            int need = s_need;
+            for (int b = 255; b >= 0; --b) {
+                const int c = (int) s_h[b];
+                if (c >= need) {
+                    s_pre[0] = prefix | ((unsigned) b << shift);
+                    s_pre[1] = mask | (255u << shift);
+                    break;
+                }
+                need -= c;
+            }
+            s_need = need;
+        }
+        __syncthreads();
+    }
+    const unsigned cut = s_pre[0];
+    const int need_eq = s_need;
+    if (pr) {
+        __syncthreads();
+        if (tid == 0) {
+            t1 = clock64();
+            const_cast<unsigned long long*>(sc->prof)[6] = t1 - t0;
+        }
+    }
+    if (FUSEALL == 0) {
+        if (tid == 0) {
+            sc->cut[0] = cut;
+            sc->cut[1] = (unsigned) need_eq;
+            sc->counter = 0u;
+        }
+        return;
+    }
+    // ---- the A753 final block, unchanged: count (coalesced groups), ballot gather, counting rank, cells
+    unsigned long long tk = 0ull, ts = 0ull, tg = 0ull;
+    if (pr) {
+        __syncthreads();
+        if (tid == 0) tk = clock64();
+    }
+    const int cb = ((n_vis + NG * LG - 1) / (NG * LG)) * LG;   // a group's contiguous chunk, whole 32-lane tiles
+    const int base = g * cb, end = min(n_vis, base + cb), nt = cb / LG;   // every lane runs the same count
+    int gt = 0, eq = 0;
+    for (int j = 0; j < nt; ++j) {   // (no lane leaves early: a ballot must not see half a wave)
+        const int i = base + j * LG + l;
+        const unsigned k = i < end ? maya::kernels::dsa::score_key(score[i]) : 0u;
+        gt += k > cut;
+        eq += k == cut;
+    }
+    if (pr) {
+        __syncthreads();
+        if (tid == 0) {
+            ts = clock64();
+            const_cast<int*>(sc->waux)[64] = (int) (ts - tk);
+        }
+    }
+    s_cg[tid] = gt;
+    s_ce[tid] = eq;
+    __syncthreads();
+    if (tid < NG) {   // the groups' totals (one thread a group: 32 LDS reads, no wave shuffle)
+        int a = 0, b = 0;
+        for (int i = 0; i < LG; ++i) {
+            a += s_cg[tid * LG + i];
+            b += s_ce[tid * LG + i];
+        }
+        s_gt[tid] = a;
+        s_eq[tid] = b;
+    }
+    __syncthreads();
+    if (tid == 0) {   // the groups' exclusive prefixes, and the start of the ties in s_win
+        int a = 0, b = 0;
+        for (int w = 0; w < NG; ++w) {
+            s_og[w] = a;
+            s_oe[w] = b;
+            a += s_gt[w];
+            b += s_eq[w];
+        }
+        s_tie[0] = a;   // == top - need_eq
+    }
+    __syncthreads();
+    if (pr) {
+        __syncthreads();
+        if (tid == 0) {
+            tg = clock64();
+            const_cast<int*>(sc->waux)[65] = (int) (tg - ts);   // the group totals + prefixes
+        }
+    }
+    // the winners in pool order: the group's chunk, then the tile's lane order
+    const int n_gt = s_tie[0];
+    int ogi = s_og[g], oei = s_oe[g];
+    for (int j = 0; j < nt; ++j) {
+        const int i = base + j * LG + l;
+        const unsigned k = i < end ? maya::kernels::dsa::score_key(score[i]) : 0u;
+        const unsigned mg = (unsigned) __ballot_sync((unsigned long long) -1, k > cut);
+        const unsigned me = (unsigned) __ballot_sync((unsigned long long) -1, k == cut);
+        if (k > cut) {
+            s_win[ogi + lane_pop(mg, l)] = ((unsigned long long) k << 32) | (unsigned long long) (~(unsigned) i);
+        } else if (k == cut) {
+            const int oe = oei + lane_pop(me, l);
+            if (oe < need_eq)   // the first `need_eq` ties in pool order, as the reference's
+                s_win[n_gt + oe] = ((unsigned long long) k << 32) | (unsigned long long) (~(unsigned) i);
+        }
+        ogi += (int) __popc(mg);
+        oei += (int) __popc(me);
+    }
+    __syncthreads();
+    if (pr && tid == 0) {
+        const_cast<int*>(sc->waux)[66] = (int) (clock64() - tg);   // the gather pass
+    }
+    // the counting rank, eight loads in flight (A753's RANKMODE 3), into the pool table for a coalesced write
+    if (tid < top) {
+        const unsigned long long w = s_win[tid];
+        int r0 = 0, r1 = 0, r2 = 0, r3 = 0, r4 = 0, r5 = 0, r6 = 0, r7 = 0;
+        int q = 0;
+        for (; q + 8 <= top; q += 8) {
+            const unsigned long long a0 = s_win[q], a1 = s_win[q + 1], a2 = s_win[q + 2], a3 = s_win[q + 3];
+            const unsigned long long a4 = s_win[q + 4], a5 = s_win[q + 5], a6 = s_win[q + 6], a7 = s_win[q + 7];
+            r0 += a0 > w;
+            r1 += a1 > w;
+            r2 += a2 > w;
+            r3 += a3 > w;
+            r4 += a4 > w;
+            r5 += a5 > w;
+            r6 += a6 > w;
+            r7 += a7 > w;
+        }
+        int rank = r0 + r1 + r2 + r3 + r4 + r5 + r6 + r7;
+        for (; q < top; ++q) rank += s_win[q] > w;
+        s_pool[rank] = (int) ~(unsigned) (w & 0xffffffffull);
+    }
+    __syncthreads();
+    if (pr && tid == 0) {
+        int* wx = const_cast<int*>(sc->waux);
+        wx[67] = (int) (clock64() - tg - (long long) wx[66]);   // the rank step
+    }
+    for (int i = tid; i < top * kpool; i += NT) {
+        const int r = i / kpool;
+        cells[i] = s_pool[r] * kpool + (i - r * kpool);   // consecutive threads, consecutive cells
+    }
+    if (tid == 0) {   // the tail, as the reference's
+        for (int m = 0; m < kpool - 1; ++m) {
+            const int cell = n_vis * kpool + m;
+            if (cell <= pos) cells[top * kpool + m] = cell;
+        }
+    }
+}
+
+// ---------------------------------------------------------------- A787b: the select in one block, narrowed
+// A787's first form put the four radix passes in one block but kept a 256-bin histogram shared by all 1024 threads:
+// the LDS atomics then serialised on the few hot exponent bins and a pass cost 30 us in-block against 19 us for the
+// CU-split launch (measured: the fused form 155.4 us against A753's 115.2 us at n_vis 32599 - a regression, kept as
+// mode 20/21).  This form takes the two levers that the measurement left: (1) a histogram per 64-lane wave, padded
+// to 257 words so the waves do not share banks - the atomics only contend inside a wave; (2) after the first byte
+// is known, the remaining three passes run over the CANDIDATE KEYS IN LDS instead of over the whole range (the byte
+// of a float's key holds most of the mass in a handful of exponent values, so the candidate list is a few thousand
+// keys); when it does not fit, the passes fall back to the full range, which is exact as well.  The cut-off key and
+// its tie count are the reference's, so the cells stay bit-identical - the final block below is A753's.
+constexpr int R11B_NT = 1024, R11B_LG = 32, R11B_NG = R11B_NT / R11B_LG;
+constexpr int R11B_NW = R11B_NT / 64;   // the 64-lane waves
+constexpr int R11B_CAND = 4096;        // candidate keys (16 KB)
+
+template<int WITH_P1>   // 1: the first byte here, 0: the CU-split pass 1 already stored it in sc->pre[1]
+__global__ void __launch_bounds__(1024) sel_r11b_kernel(const float* __restrict__ score, int n_vis, int kpool, int top,
+                                                        int n_sel, int pos, int* __restrict__ cells,
+                                                        SelScratch* __restrict__ sc) {
+    constexpr int NT = R11B_NT, LG = R11B_LG, NG = R11B_NG, NW = R11B_NW, CAND = R11B_CAND;
+    __shared__ unsigned s_hist[NW * 257];   // a wave's own histogram, 257 words apart (no shared banks)
+    __shared__ unsigned s_h[256];
+    __shared__ unsigned s_cand[CAND];   // NG contiguous regions of CAPG keys each (no shared counter)
+    __shared__ unsigned s_pre[2];
+    __shared__ int s_need, s_ncg[NG], s_over[1];
+    __shared__ int s_gt[NG], s_eq[NG], s_og[NG], s_oe[NG], s_tie[1], s_pool[NT];
+    __shared__ int s_cg[NT], s_ce[NT];
+    __shared__ unsigned long long s_win[NT];
+    const int tid = threadIdx.x, l = tid & (LG - 1), g = tid >> 5, wv = tid >> 6;
+    const bool pr = sc->prof_on != 0u;
+    unsigned long long t0 = 0ull;
+    if (pr && tid == 0) t0 = clock64();
+    if (tid == 0) {
+        s_pre[0] = 0u;
+        s_pre[1] = 0u;
+        s_need = top;
+        s_over[0] = 0;
+    }
+    for (int i = tid; i < n_sel; i += NT) cells[i] = -1;
+    if (WITH_P1 != 0) {
+        // ---- pass 1 over the full range: a per-wave histogram of the top byte
+        for (int i = tid; i < NW * 257; i += NT) s_hist[i] = 0u;
+        __syncthreads();
+        for (int i = tid; i < n_vis; i += NT) {
+            const unsigned k = maya::kernels::dsa::score_key(score[i]);
+            atomicAdd(&s_hist[wv * 257 + (k >> 24)], 1u);
+        }
+        __syncthreads();
+        if (tid < 256) {
+            int a = 0;
+            for (int w = 0; w < NW; ++w) a += (int) s_hist[w * 257 + tid];
+            s_h[tid] = (unsigned) a;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            int need = s_need;
+            for (int b = 255; b >= 0; --b) {
+                const int c = (int) s_h[b];
+                if (c >= need) {
+                    s_pre[0] = (unsigned) b << 24;
+                    s_pre[1] = 255u << 24;
+                    break;
+                }
+                need -= c;
+            }
+            s_need = need;
+        }
+        __syncthreads();
+    } else {   // the CU-split kernel's pass 1 wrote {prefix, mask, need}
+        if (tid == 0) {
+            s_pre[0] = sc->pre[1][0];
+            s_pre[1] = sc->pre[1][1];
+            s_need = (int) sc->pre[1][2];
+        }
+        __syncthreads();
+    }
+    // ---- the candidates: the keys of pass 1's byte, in LDS.  A 32-lane group owns a contiguous span and appends
+    // into its own region with the ballot's lane popcount (no atomic: a single counter serialised the appends and
+    // cost more than the passes it was meant to save - measured, mode 30/31 before this form).
+    {
+        constexpr int CAPG = CAND / NG;   // 128 keys a group
+        const unsigned b0 = s_pre[0] >> 24;
+        const int span = ((n_vis + NG * 32 - 1) / (NG * 32)) * 32;   // whole 32-lane tiles
+        const int gbase = g * span, gend = min(n_vis, gbase + span), nt = span / 32;
+        int q = 0;
+        for (int j = 0; j < nt; ++j) {   // (no lane leaves early: a ballot must not see half a wave)
+            const int i = gbase + j * 32 + l;
+            const unsigned k = i < gend ? maya::kernels::dsa::score_key(score[i]) : 0u;
+            const bool act = (i < gend) && ((k >> 24) == b0);
+            const unsigned m = (unsigned) __ballot_sync((unsigned long long) -1, act);
+            if (act) {
+                const int pos = q + lane_pop(m, l);
+                if (pos < CAPG) s_cand[g * CAPG + pos] = k;
+            }
+            q += (int) __popc(m);
+        }
+        if (tid < NG) {
+            s_ncg[tid] = min(q, (int) (CAND / NG));
+            if (q > (int) (CAND / NG)) s_over[0] = 1;
+        }
+    }
+    __syncthreads();
+    int nc = 0;
+    for (int i = tid; i < NG; i += NT) nc += s_ncg[i];
+    // ---- passes 2..4: the candidate keys when they fit, else the full range (both exact)
+    for (int p = 2; p <= 4; ++p) {
+        const int shift = 32 - 8 * p;
+        const unsigned prefix = s_pre[0], mask = s_pre[1];
+        for (int i = tid; i < NW * 257; i += NT) s_hist[i] = 0u;
+        __syncthreads();
+        if (s_over[0] == 0) {
+            constexpr int CAPG = CAND / NG;
+            for (int i = tid; i < CAND; i += NT) {
+                const int gi = i / CAPG;
+                if (i - gi * CAPG >= s_ncg[gi]) continue;
+                const unsigned k = s_cand[i];
+                if ((k & mask) == prefix) atomicAdd(&s_hist[wv * 257 + ((k >> shift) & 255u)], 1u);
+            }
+        } else {   // the pathological case (one byte holds more than CAND keys): the full range, as the split one
+            for (int i = tid; i < n_vis; i += NT) {
+                const unsigned k = maya::kernels::dsa::score_key(score[i]);
+                if ((k & mask) == prefix) atomicAdd(&s_hist[wv * 257 + ((k >> shift) & 255u)], 1u);
+            }
+        }
+        __syncthreads();
+        if (tid < 256) {
+            int a = 0;
+            for (int w = 0; w < NW; ++w) a += (int) s_hist[w * 257 + tid];
+            s_h[tid] = (unsigned) a;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            int need = s_need;
+            for (int b = 255; b >= 0; --b) {
+                const int c = (int) s_h[b];
+                if (c >= need) {
+                    s_pre[0] = prefix | ((unsigned) b << shift);
+                    s_pre[1] = mask | (255u << shift);
+                    break;
+                }
+                need -= c;
+            }
+            s_need = need;
+        }
+        __syncthreads();
+    }
+    const unsigned cut = s_pre[0];
+    const int need_eq = s_need;
+    if (pr) {
+        __syncthreads();
+        if (tid == 0) {
+            const_cast<unsigned long long*>(sc->prof)[6] = clock64() - t0;
+            const_cast<unsigned long long*>(sc->prof)[7] = (unsigned long long) nc;
+        }
+    }
+    // ---- the A753 final block: count (coalesced 32-lane groups), ballot gather, counting rank, cells
+    unsigned long long tk = 0ull, ts = 0ull, tg = 0ull;
+    if (pr) {
+        __syncthreads();
+        if (tid == 0) tk = clock64();
+    }
+    const int cb = ((n_vis + NG * LG - 1) / (NG * LG)) * LG;   // a group's contiguous chunk, whole 32-lane tiles
+    const int base = g * cb, end = min(n_vis, base + cb), nt = cb / LG;   // every lane runs the same count
+    int gt = 0, eq = 0;
+    for (int j = 0; j < nt; ++j) {   // (no lane leaves early: a ballot must not see half a wave)
+        const int i = base + j * LG + l;
+        const unsigned k = i < end ? maya::kernels::dsa::score_key(score[i]) : 0u;
+        gt += k > cut;
+        eq += k == cut;
+    }
+    if (pr) {
+        __syncthreads();
+        if (tid == 0) {
+            ts = clock64();
+            const_cast<int*>(sc->waux)[64] = (int) (ts - tk);
+        }
+    }
+    s_cg[tid] = gt;
+    s_ce[tid] = eq;
+    __syncthreads();
+    if (tid < NG) {   // the groups' totals (one thread a group: 32 LDS reads, no wave shuffle)
+        int a = 0, b = 0;
+        for (int i = 0; i < LG; ++i) {
+            a += s_cg[tid * LG + i];
+            b += s_ce[tid * LG + i];
+        }
+        s_gt[tid] = a;
+        s_eq[tid] = b;
+    }
+    __syncthreads();
+    if (tid == 0) {   // the groups' exclusive prefixes, and the start of the ties in s_win
+        int a = 0, b = 0;
+        for (int w = 0; w < NG; ++w) {
+            s_og[w] = a;
+            s_oe[w] = b;
+            a += s_gt[w];
+            b += s_eq[w];
+        }
+        s_tie[0] = a;   // == top - need_eq
+    }
+    __syncthreads();
+    if (pr) {
+        __syncthreads();
+        if (tid == 0) {
+            tg = clock64();
+            const_cast<int*>(sc->waux)[65] = (int) (tg - ts);   // the group totals + prefixes
+        }
+    }
+    // the winners in pool order: the group's chunk, then the tile's lane order
+    const int n_gt = s_tie[0];
+    int ogi = s_og[g], oei = s_oe[g];
+    for (int j = 0; j < nt; ++j) {
+        const int i = base + j * LG + l;
+        const unsigned k = i < end ? maya::kernels::dsa::score_key(score[i]) : 0u;
+        const unsigned mg = (unsigned) __ballot_sync((unsigned long long) -1, k > cut);
+        const unsigned me = (unsigned) __ballot_sync((unsigned long long) -1, k == cut);
+        if (k > cut) {
+            s_win[ogi + lane_pop(mg, l)] = ((unsigned long long) k << 32) | (unsigned long long) (~(unsigned) i);
+        } else if (k == cut) {
+            const int oe = oei + lane_pop(me, l);
+            if (oe < need_eq)   // the first `need_eq` ties in pool order, as the reference's
+                s_win[n_gt + oe] = ((unsigned long long) k << 32) | (unsigned long long) (~(unsigned) i);
+        }
+        ogi += (int) __popc(mg);
+        oei += (int) __popc(me);
+    }
+    __syncthreads();
+    if (pr && tid == 0) {
+        const_cast<int*>(sc->waux)[66] = (int) (clock64() - tg);   // the gather pass
+    }
+    // the counting rank, eight loads in flight (A753's RANKMODE 3), into the pool table for a coalesced write
+    if (tid < top) {
+        const unsigned long long w = s_win[tid];
+        int r0 = 0, r1 = 0, r2 = 0, r3 = 0, r4 = 0, r5 = 0, r6 = 0, r7 = 0;
+        int q = 0;
+        for (; q + 8 <= top; q += 8) {
+            const unsigned long long a0 = s_win[q], a1 = s_win[q + 1], a2 = s_win[q + 2], a3 = s_win[q + 3];
+            const unsigned long long a4 = s_win[q + 4], a5 = s_win[q + 5], a6 = s_win[q + 6], a7 = s_win[q + 7];
+            r0 += a0 > w;
+            r1 += a1 > w;
+            r2 += a2 > w;
+            r3 += a3 > w;
+            r4 += a4 > w;
+            r5 += a5 > w;
+            r6 += a6 > w;
+            r7 += a7 > w;
+        }
+        int rank = r0 + r1 + r2 + r3 + r4 + r5 + r6 + r7;
+        for (; q < top; ++q) rank += s_win[q] > w;
+        s_pool[rank] = (int) ~(unsigned) (w & 0xffffffffull);
+    }
+    __syncthreads();
+    if (pr && tid == 0) {
+        int* wx = const_cast<int*>(sc->waux);
+        wx[67] = (int) (clock64() - tg - (long long) wx[66]);   // the rank step
+    }
+    for (int i = tid; i < top * kpool; i += NT) {
+        const int r = i / kpool;
+        cells[i] = s_pool[r] * kpool + (i - r * kpool);   // consecutive threads, consecutive cells
+    }
     if (tid == 0) {   // the tail, as the reference's
         for (int m = 0; m < kpool - 1; ++m) {
             const int cell = n_vis * kpool + m;
@@ -4385,6 +5316,10 @@ __global__ void __launch_bounds__(256) mla_split_kernel(const float* __restrict_
 // ---------------------------------------------------------------- A693 (VarD_VStage_VEC_NG_U4): bit-exact mla_split_kernel
 // Vectorized 8-elem staging (uint2+scale / uint4 -> ds_write_b128) + NG score loop (kv_lora == 512, skip cell<0)
 // + 8-col vectorized PV loop (ds_read_b128, unroll 4). Exact same per-element fp32 arithmetic and reduction order.
+// A752: the head pack as ONE parameter - eight/16/32/64 heads a block.  MLA_HPB is 16, so four blocks serve the same
+// chunk and each stages the chunk's 32 latent rows again (4x the row reads).  The take-two pair's sweep says fewer
+// blocks (more heads a block) save that re-staging but cost occupancy; which side wins is a measurement, not a guess.
+template<int HPB>
 __global__ void __launch_bounds__(256) mla_split_vopt_kernel(const float* __restrict__ q_abs,
                                                              const uint16_t* __restrict__ lat,
                                                              const int* __restrict__ cells, int n_sel, int n_head,
@@ -4392,10 +5327,10 @@ __global__ void __launch_bounds__(256) mla_split_vopt_kernel(const float* __rest
                                                              bool q8) {
     extern __shared__ float smem[];
     uint16_t* sL = (uint16_t*) smem;                   // MLA_CHUNK x kv_lora, FP16
-    float* sS = smem + MLA_CHUNK * kv_lora / 2;        // MLA_HPB x MLA_CHUNK scores -> weights
+    float* sS = smem + MLA_CHUNK * kv_lora / 2;        // HPB x MLA_CHUNK scores -> weights
     __shared__ int s_cell[MLA_CHUNK];
     const int b = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, nw = blockDim.x >> 5;
-    const int h0 = blockIdx.y * MLA_HPB, nh = min(MLA_HPB, n_head - h0);
+    const int h0 = blockIdx.y * HPB, nh = min(HPB, n_head - h0);
     const int s0 = b * MLA_CHUNK;
     const int ns = min(MLA_CHUNK, n_sel - s0);
     if (tid < MLA_CHUNK) s_cell[tid] = tid < ns ? cells[s0 + tid] : -1;
@@ -4480,6 +5415,151 @@ __global__ void __launch_bounds__(256) mla_split_vopt_kernel(const float* __rest
             const uint16_t* hv = (const uint16_t*) &v;
 #pragma unroll
             for (int j = 0; j < 8; ++j) acc[j] += w * lat_f(hv[j]);
+        }
+        float* pmr = pm + (size_t) hh * (kv_lora + 2) + 8 * g;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) pmr[j] = acc[j];
+    }
+}
+
+// ---------------------------------------------------------------- A778 (MAYA_GLM_MLA_Q8DOT=1|2): the INT8 record in the LDS
+// --kv int8 already holds 512 int8 and 16 FP16 steps a row (lat8_rec_bytes = 544 B).  mla_split_vopt_kernel expands
+// that into 32 KiB of FP16 a chunk - one block a CU - and turns it back into FP32 for both products.  This kernel
+// stages the record's bytes as they are (16 KiB) and does the PV product in FP32 on the dequantised byte, which is
+// exact against the record.  LDS 20.6 KiB -> three blocks a CU.  The score product has two forms:
+//   int8q = true  (Q8DOT=1): v_dot4_i32_i8 on a q quantised to int8 once a head and 32-cell step (symmetric, the
+//                            exact 32-element amax) - 4 VGPR a lane instead of 16 floats; QK differs by at most
+//                            1/127 of the step's amax a cell (lossy, A459 KL gate)
+//   int8q = false (Q8DOT=2): the lane's 16 cells as FP32 against the same bytes - no q quantisation at all, and
+//                            more precise than the FP16 staging (the dequantised value is not rounded a second time)
+// Shape: kv_lora == 512 - 16 contiguous cells a lane in the score, 8 bytes a group in the PV.
+template<int HPB, bool INT8Q>
+__global__ void __launch_bounds__(256) mla_split_q8dot_kernel(const float* __restrict__ q_abs,
+                                                             const uint16_t* __restrict__ lat,
+                                                             const int* __restrict__ cells, int n_sel, int n_head,
+                                                             int qk_nope, int kv_lora, float* __restrict__ part,
+                                                             bool q8) {
+    (void) q8;                                          // the caller only takes this kernel for --kv int8
+    extern __shared__ float smem[];
+    int8_t* sLq = (int8_t*) smem;                       // MLA_CHUNK x kv_lora, INT8 (16 KiB)
+    float* sSc = smem + MLA_CHUNK * kv_lora / 4;       // MLA_CHUNK x (kv_lora / 32) steps (2 KiB)
+    float* sS = sSc + MLA_CHUNK * (kv_lora >> 5);      // HPB x MLA_CHUNK scores -> weights (2 KiB)
+    __shared__ int s_cell[MLA_CHUNK];
+    const int b = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, nw = blockDim.x >> 5;
+    const int h0 = blockIdx.y * HPB, nh = min(HPB, n_head - h0);
+    const int s0 = b * MLA_CHUNK;
+    const int ns = min(MLA_CHUNK, n_sel - s0);
+    if (tid < MLA_CHUNK) s_cell[tid] = tid < ns ? cells[s0 + tid] : -1;
+    __syncthreads();
+    const int cpb = kv_lora >> 3;                      // 8 bytes a group
+    const int nsb = kv_lora >> 5;                      // 32 cells a step, one FP16 scale each
+    const size_t rec_b = (size_t) lat8_rec_bytes(kv_lora);
+    const uint8_t* lat_u8 = (const uint8_t*) lat;
+    for (int g = tid; g < MLA_CHUNK * cpb; g += blockDim.x) {
+        const int s = g / cpb;
+        const int c = (g - s * cpb) << 3;
+        const int cell = s_cell[s];
+        uint2 out = make_uint2(0u, 0u);
+        if (cell >= 0) out = *(const uint2*) (lat_u8 + rec_b * (size_t) cell + c);
+        *(uint2*) (sLq + s * kv_lora + c) = out;
+    }
+    for (int g = tid; g < MLA_CHUNK * nsb; g += blockDim.x) {
+        const int s = g / nsb, sb = g - s * nsb;
+        const int cell = s_cell[s];
+        sSc[s * nsb + sb] = cell < 0
+                                ? 0.0f
+                                : __half2float(((const __half*) (lat_u8 + rec_b * (size_t) cell + kv_lora))[sb]);
+    }
+    __syncthreads();
+    const float scale = rsqrtf((float) qk_nope);
+    for (int hh = warp; hh < nh; hh += nw) {
+        // 16 contiguous cells a lane: lane 2*sb and 2*sb+1 own the 32 cells of step sb, so the step's amax is one
+        // XOR-1 shuffle away.  INT8Q: four dp4a cover the lane's cells (4 VGPR instead of 16 floats); else the
+        // lane's 16 floats stay and the bytes are converted one by one - no quantisation, and no FP16 in between.
+        int32_t q4[4];
+        float q[16];
+        float qsc;
+        {
+            const float* qh = q_abs + (size_t) kv_lora * (h0 + hh) + 16 * lane;
+            float amax = 0.0f;
+#pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                q[j] = qh[j];
+                amax = fmaxf(amax, fabsf(q[j]));
+            }
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+            const float inv = amax > 0.0f ? 127.0f / amax : 0.0f;
+            qsc = (amax / 127.0f) * scale;
+            if constexpr (INT8Q) {
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    uint32_t p = 0;
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const int qi = __float2int_rn(fmaxf(-127.0f, fminf(127.0f, q[4 * k + j] * inv)));
+                        p |= (uint32_t) (uint8_t) (int8_t) qi << (8 * j);
+                    }
+                    q4[k] = (int32_t) p;
+                }
+            }
+        }
+        for (int s = 0; s < MLA_CHUNK; ++s) {
+            if (s_cell[s] < 0) {
+                if (lane == 0) sS[hh * MLA_CHUNK + s] = -INFINITY;
+                continue;
+            }
+            const int4 k4 = *(const int4*) (sLq + s * kv_lora + 16 * lane);
+            float acc;
+            if constexpr (INT8Q) {
+                int isum = __dp4a(q4[0], k4.x, 0);
+                isum = __dp4a(q4[1], k4.y, isum);
+                isum = __dp4a(q4[2], k4.z, isum);
+                isum = __dp4a(q4[3], k4.w, isum);
+                acc = warp_sum((float) isum * (qsc * sSc[s * nsb + (lane >> 1)]));
+            } else {
+                const int32_t kw[4] = {k4.x, k4.y, k4.z, k4.w};
+                float d = 0.0f;
+#pragma unroll
+                for (int k = 0; k < 4; ++k)
+#pragma unroll
+                    for (int j = 0; j < 4; ++j)
+                        d += q[4 * k + j] * (float) (int8_t) (uint8_t) (kw[k] >> (8 * j));
+                acc = warp_sum(d * (scale * sSc[s * nsb + (lane >> 1)]));
+            }
+            if (lane == 0) sS[hh * MLA_CHUNK + s] = acc;
+        }
+    }
+    __syncthreads();
+    float* pm = part + ((size_t) b * n_head + h0) * (kv_lora + 2);
+    for (int hh = warp; hh < nh; hh += nw) {
+        const float v = lane < MLA_CHUNK ? sS[hh * MLA_CHUNK + lane] : -INFINITY;
+        const float m = warp_max(v);
+        const float e = (v == -INFINITY) ? 0.0f : expf(v - m);
+        const float l = warp_sum(e);
+        if (lane < MLA_CHUNK) sS[hh * MLA_CHUNK + lane] = e;
+        if (lane == 0) {
+            pm[(size_t) hh * (kv_lora + 2) + kv_lora] = m;
+            pm[(size_t) hh * (kv_lora + 2) + kv_lora + 1] = l;
+        }
+    }
+    __syncthreads();
+    const int g = tid % cpb, hb = tid / cpb;
+    const int hs = blockDim.x / cpb;
+    const int sbg = g >> 2;                            // the group's step: 32 cells = four groups of eight
+    for (int hh = hb; hh < nh; hh += hs) {
+        float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#pragma unroll 4
+        for (int s = 0; s < MLA_CHUNK; ++s) {
+            const int2 kv = *(const int2*) (sLq + s * kv_lora + 8 * g);
+            const float ws = sS[hh * MLA_CHUNK + s] * sSc[s * nsb + sbg];
+            acc[0] += ws * (float) (int8_t) (uint8_t) (kv.x);
+            acc[1] += ws * (float) (int8_t) (uint8_t) (kv.x >> 8);
+            acc[2] += ws * (float) (int8_t) (uint8_t) (kv.x >> 16);
+            acc[3] += ws * (float) (int8_t) (uint8_t) (kv.x >> 24);
+            acc[4] += ws * (float) (int8_t) (uint8_t) (kv.y);
+            acc[5] += ws * (float) (int8_t) (uint8_t) (kv.y >> 8);
+            acc[6] += ws * (float) (int8_t) (uint8_t) (kv.y >> 16);
+            acc[7] += ws * (float) (int8_t) (uint8_t) (kv.y >> 24);
         }
         float* pmr = pm + (size_t) hh * (kv_lora + 2) + 8 * g;
 #pragma unroll
@@ -6275,13 +7355,6 @@ moe_gate_up_kernel(MoeDev d, int k, int n_embd, int n_ff, float limit,
 #if GLMF_SM60
     if constexpr (sm60_sign_on<TG>) rows_dot<TG, 2 * RPW, true>(rows, xg, n_embd, lane, tab, s, s_sg); else
 #endif
-#if defined(MAYA_USE_HIP)
-    if constexpr (TG == 22) {
-        // A715: q4/s4 der naechsten k-Iteration in flight (nur die Live-Form 4096x2048, sonst rows_dot)
-        if (g_gu22_pf_d != 0 && n_embd == 4096) rows_dot_iq2s_pf<2 * RPW>(rows, xg, lane, tab, s);
-        else rows_dot<TG, 2 * RPW>(rows, xg, n_embd, lane, tab, s);
-    } else
-#endif
     rows_dot<TG, 2 * RPW>(rows, xg, n_embd, lane, tab, s);
     if (lane == 0) {
 #pragma unroll
@@ -7676,7 +8749,8 @@ bool mv(const MvJob* jobs, int n, cudaStream_t s) {
                         // the dead-warp guard (`live = row < J.n_out`), so the values do not change.
                         static const bool a430_mv_on = a430_band_flag("MAYA_GLM_A430_MV");
                         note_gld_varc();
-                        varc::mv_c14<<<a430_nudge_blocks(acc, a430_mv_on), 256, 0, s>>>(b);
+                        // A735: form dispatch - the live body, the whole-chunk body<2> (nb >= 48) or <4> (nb == 32)
+                        varc::mv_c14_launch(b.j, m, b.skip, a430_mv_on, s);
                     }
                     else mv_kernel_t<14><<<acc, 256, 0, s>>>(b);
                     break;
@@ -7835,7 +8909,7 @@ static int hc_mode(const HcArgs& a, int* cap_rows = nullptr) {
         int sms = 0, per = 0, per3 = 0;
         cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
         cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per, hc2_kernel, HC_THREADS, 0);
-        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per3, hc3_kernel, HC_THREADS, 0);
+        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per3, hc3_kernel, HC3_THREADS, 0);
         mode = (getenv("MAYA_GLM_HC1") == nullptr && per * sms >= a.n_embd / HC2_EB) ? 2 : 1;
         if (mode == 2 && getenv("MAYA_GLM_HC2") == nullptr && a.n_embd == 4096 && per3 * sms >= a.n_embd / HC2_EB)
             mode = 3;
@@ -7885,7 +8959,7 @@ void hc(const HcArgs& a, cudaStream_t s) {
         std::fprintf(stderr, "A129 r2: hc mode %d, probe %d, n_embd %d\n", mode, (int) probe_on, a.n_embd);
     }
     if (mode == 3) {
-        hc3_kernel<<<a.n_embd / HC2_EB, HC_THREADS, 0, s>>>(a);
+        hc3_kernel<<<a.n_embd / HC2_EB, HC3_THREADS, 0, s>>>(a);
         launch_check("hc3");
         // A129 Runde 2, PROBE (MAYA_GLM_HC_PROBE=1): one further, identical launch whose outputs go to
         // scratch - the same reads (w_fn, R_old, comb_in, norm_w), the same arithmetic, the same two grid
@@ -7922,7 +8996,7 @@ void hc(const HcArgs& a, cudaStream_t s) {
                     p.pre = b4 + 8;
                     p.post = b4 + 12;
                     p.comb = b4 + 16;
-                    hc3_kernel<<<nb, HC_THREADS, 0, s>>>(p);
+                    hc3_kernel<<<nb, HC3_THREADS, 0, s>>>(p);
                     launch_check("hc3_probe");
                 }
             }
@@ -8134,6 +9208,28 @@ T env_shape(const char* name) {
 std::atomic<int> g_dsa2_set{0}, g_mla2_set{0};
 std::atomic<int> g_sel2_set{0};   // A718: the split radix select
 int g_sel2_bench = 1;   // A718: 1 the split select, 2 its radix passes only, 3 its final block only
+// A752: the take-two merge alone, on the live split kernel (maiden run: ATT N2 as a pair is 1.66x slower, but the
+// merge is the piece the 131K decode pays 1.290 ms for - A581; one parameter, one switch)
+std::atomic<int> g_comb2_set{0};
+int g_comb2_bench = 0;
+int comb2_on() {
+    static const int env = []() {
+        const char* v = std::getenv("MAYA_GLM_MLA_COMB2");
+        return v == nullptr ? 0 : (v[0] != '0');
+    }();
+    return g_comb2_set.load(std::memory_order_acquire) ? g_comb2_bench : env;
+}
+// A752: the live split kernel's head pack (8/16/32/64 heads a block); 16 is the default it has always used
+std::atomic<int> g_vhpb_set{0};
+int g_vhpb_bench = 16;
+int vopt_hpb_sel() {
+    static const int env = []() {
+        const char* v = std::getenv("MAYA_GLM_MLA_VOPT_HPB");
+        const int n = v == nullptr ? 16 : std::atoi(v);
+        return (n == 8 || n == 16 || n == 32 || n == 64) ? n : 16;
+    }();
+    return g_vhpb_set.load(std::memory_order_acquire) ? g_vhpb_bench : env;
+}
 DsaScore2 g_dsa2_bench;
 MlaAttn2 g_mla2_bench;
 DsaScore2 dsa2_shape() {
@@ -8227,12 +9323,23 @@ static SelScratch* sel_scratch(int dev) {
 }
 
 // A718: the split select's switches (read once; the bench overrides them through hip_expert_bench)
-int dsa_select2_mode() {   // 0 off, 1 the split select, 2 its radix passes only, 3 its final block only
+int dsa_select2_mode() {   // 0 off, 1 the split select, 2 its radix passes only, 3 its final block only,
+                           // 4/5 A753: the coalesced final block (4 the whole select, 5 the final block only),
+                           // 6/7 the same with the two-thread rank,
+                           // 22 A787: one radix pass only (its fixed cost),
+                           // 20/21 A787: the four radix passes in ONE block (20 the radix only, 21 the whole select)
     static const int env = [] {
-        const char* v = std::getenv("MAYA_GLM_DSA_SELECT2");
-        const int r = v != nullptr ? std::atoi(v) : 0;
+        const char* v = std::getenv("MAYA_GLM_DSA_TOPK_R11");   // A787: 1 the whole select in one launch, 2 the radix only
+        if (v != nullptr && std::atoi(v) != 0) {
+            const int r = std::atoi(v) == 1 ? 32 : 33;   // 32 the three-pass 11+11+10 select (adopted), 33 its radix only
+            std::fprintf(stderr, "[A787] glm_fast dsa_select: MAYA_GLM_DSA_TOPK_R11=%s -> mode %d (the 11+11+10 radix)\n",
+                         v, r);
+            return r;
+        }
+        const char* w = std::getenv("MAYA_GLM_DSA_SELECT2");
+        const int r = w != nullptr ? std::atoi(w) : 0;
         if (r > 0) std::fprintf(stderr, "glm_fast dsa_select: MAYA_GLM_DSA_SELECT2=%d - the split radix select\n", r);
-        return r >= 0 && r <= 3 ? r : 0;
+        return r >= 0 && (r <= 13 || (r >= 20 && r <= 22) || (r >= 30 && r <= 33)) ? r : 0;
     }();
     return g_sel2_set.load(std::memory_order_acquire) ? g_sel2_bench : env;
 }
@@ -8257,15 +9364,86 @@ void dsa_select(const float* score, int n_vis, int kpool, int top_pools, int n_s
         if (sc != nullptr) {
             const int top = std::min(top_pools, n_vis);
             const int nb = std::max(1, std::min(dsa_select2_bpc() * multiprocessors(dev), (n_vis + 511) / 512));
-            if (mode != 3) {   // (mode 2/3: the two halves alone, for the split's own cost accounting)
-                sel_hist_kernel<<<nb, 256, 0, s>>>(score, n_vis, nullptr, 0u, 0u, top, sc->hist[0], sc->hist[1],
-                                                   sc->pre[1], sc->cut, &sc->counter, 24);
-                for (int p = 1; p < 4; ++p)
-                    sel_hist_kernel<<<nb, 256, 0, s>>>(score, n_vis, sc->pre[p & 1], 0u, 0u, 0, sc->hist[p & 1],
-                                                       sc->hist[(p + 1) & 1], sc->pre[(p + 1) & 1], sc->cut,
-                                                       &sc->counter, 24 - 8 * p);
+            if (mode == 20 || mode == 21) {   // A787: the radix passes in one block (21: and the whole select)
+                static bool marked = false;
+                if (!marked) {
+                    marked = true;
+                    std::fprintf(stderr, "[A787] dsa_select: the one-launch select, mode %d, n_vis %d top %d\n", mode,
+                                 n_vis, top);
+                }
+                if (mode == 21) {
+                    sel_r11_kernel<1><<<1, 1024, 0, s>>>(score, n_vis, kpool, top, n_sel, pos, cells, sc);
+                } else {
+                    sel_r11_kernel<0><<<1, 1024, 0, s>>>(score, n_vis, kpool, top, n_sel, pos, cells, sc);
+                    sel_final_w_kernel<3><<<1, 1024, 0, s>>>(score, n_vis, kpool, top, n_sel, pos, cells, sc);
+                }
+                launch_check("dsa_select_r11");
+                return;
             }
-            if (mode != 2) sel_final_kernel<<<1, 1024, 0, s>>>(score, n_vis, kpool, top, n_sel, pos, cells, sc);
+            if (mode == 32 || mode == 33) {   // A787c: three passes 11+11+10 (2048/2048/1024 bins) + A753's final
+                static bool marked3 = false;
+                if (!marked3) {
+                    marked3 = true;
+                    std::fprintf(stderr, "[A787] dsa_select: the three-pass 11+11+10 radix, mode %d, n_vis %d top %d\n",
+                                 mode, n_vis, top);
+                }
+                sel_hist_kernel<2048><<<nb, 256, 0, s>>>(score, n_vis, nullptr, 0u, 0u, top, sc->hist[0], sc->hist[1],
+                                                         sc->pre[1], sc->cut, &sc->counter, 21);
+                sel_hist_kernel<2048><<<nb, 256, 0, s>>>(score, n_vis, sc->pre[1], 0u, 0u, 0, sc->hist[1], sc->hist[0],
+                                                         sc->pre[0], sc->cut, &sc->counter, 10);
+                // the last pass zeroes its OWN buffer as well: a 3-pass run ends on hist[0], and a later four-pass
+                // run starts on hist[0] - leaving it dirty cost mode 1 four wrong cells at n_vis 65536 (measured)
+                if (mode == 32) {
+                    sel_hist_kernel<1024><<<nb, 256, 0, s>>>(score, n_vis, sc->pre[0], 0u, 0u, 0, sc->hist[0],
+                                                             sc->hist[0], sc->pre[1], sc->cut, &sc->counter, 0);
+                    sel_final_w_kernel<3><<<1, 1024, 0, s>>>(score, n_vis, kpool, top, n_sel, pos, cells, sc);
+                } else {
+                    sel_hist_kernel<1024><<<nb, 256, 0, s>>>(score, n_vis, sc->pre[0], 0u, 0u, 0, sc->hist[0],
+                                                             sc->hist[0], sc->pre[1], sc->cut, &sc->counter, 0);
+                }
+                launch_check("dsa_select_r11c");
+                return;
+            }
+            if (mode == 30 || mode == 31) {   // A787b: the narrowed one-block select (31: the split kernel's pass 1 first)
+                static bool marked2 = false;
+                if (!marked2) {
+                    marked2 = true;
+                    std::fprintf(stderr, "[A787] dsa_select: the narrowed one-block select, mode %d, n_vis %d top %d\n",
+                                 mode, n_vis, top);
+                }
+                if (mode == 31)
+                    sel_hist_kernel<256><<<nb, 256, 0, s>>>(score, n_vis, nullptr, 0u, 0u, top, sc->hist[0], sc->hist[1],
+                                                       sc->pre[1], sc->cut, &sc->counter, 24);
+                if (mode == 30)
+                    sel_r11b_kernel<1><<<1, 1024, 0, s>>>(score, n_vis, kpool, top, n_sel, pos, cells, sc);
+                else
+                    sel_r11b_kernel<0><<<1, 1024, 0, s>>>(score, n_vis, kpool, top, n_sel, pos, cells, sc);
+                launch_check("dsa_select_r11b");
+                return;
+            }
+            if (mode != 5 && mode != 7 && mode != 9 && mode != 11 && mode != 13) {   // (mode 2/3/5/7: the halves alone, for the split's own cost accounting)
+                const int ser = (mode == 1 || mode == 2) ? 1 : 0;   // A787: the pre-A787 serial bin walk as the control
+                sel_hist_kernel<256><<<nb, 256, 0, s>>>(score, n_vis, nullptr, 0u, 0u, top, sc->hist[0], sc->hist[1],
+                                                   sc->pre[1], sc->cut, &sc->counter, 24, ser);
+                for (int p = 1; p < 4 && mode != 22; ++p)
+                    sel_hist_kernel<256><<<nb, 256, 0, s>>>(score, n_vis, sc->pre[p & 1], 0u, 0u, 0, sc->hist[p & 1],
+                                                       sc->hist[(p + 1) & 1], sc->pre[(p + 1) & 1], sc->cut,
+                                                       &sc->counter, 24 - 8 * p, ser);
+            }
+            if (mode == 1)
+                sel_final_w_kernel<3><<<1, 1024, 0, s>>>(score, n_vis, kpool, top, n_sel, pos, cells, sc);
+            else if (mode == 3 || mode == 4)
+                sel_final_kernel<<<1, 1024, 0, s>>>(score, n_vis, kpool, top, n_sel, pos, cells, sc);
+            else if (mode == 5)
+                sel_final_w_kernel<0><<<1, 1024, 0, s>>>(score, n_vis, kpool, top, n_sel, pos, cells, sc);
+            else if (mode == 6 || mode == 7)
+                sel_final_w_kernel<1><<<1, 1024, 0, s>>>(score, n_vis, kpool, top, n_sel, pos, cells, sc);
+            else if (mode == 8 || mode == 9)
+                sel_final_w_kernel<2><<<1, 1024, 0, s>>>(score, n_vis, kpool, top, n_sel, pos, cells, sc);
+            else if (mode == 10 || mode == 11)
+                sel_final_w_kernel<3><<<1, 1024, 0, s>>>(score, n_vis, kpool, top, n_sel, pos, cells, sc);
+            else if (mode == 12 || mode == 13)
+                sel_final_w_kernel<4><<<1, 1024, 0, s>>>(score, n_vis, kpool, top, n_sel, pos, cells, sc);
             launch_check("dsa_select2");
             return;
         }
@@ -8355,6 +9533,38 @@ bool dsa_select_config(int on) {
     return true;
 }
 
+// A753: the final block's per-phase clocks (diagnosis only - the kernel branches on prof_on, which is 0 in the engine)
+bool dsa_sel_prof(int on) {
+    int dev = 0;
+    cudaGetDevice(&dev);
+    SelScratch* sc = sel_scratch(dev);
+    if (sc == nullptr) return false;
+    const unsigned v = on ? 1u : 0u;
+    if (cudaMemcpy(&sc->prof_on, &v, sizeof(v), cudaMemcpyHostToDevice) != cudaSuccess) return false;
+    return true;
+}
+bool dsa_sel_prof_read(unsigned long long* out) {
+    int dev = 0;
+    cudaGetDevice(&dev);
+    SelScratch* sc = sel_scratch(dev);
+    if (sc == nullptr || out == nullptr) return false;
+    return cudaMemcpy(out, sc->prof, sizeof(sc->prof), cudaMemcpyDeviceToHost) == cudaSuccess;
+}
+bool dsa_sel_waux(int* out) {   // A753: the per-wave counts and prefixes of the coalesced final block
+    int dev = 0;
+    cudaGetDevice(&dev);
+    SelScratch* sc = sel_scratch(dev);
+    if (sc == nullptr || out == nullptr) return false;
+    return cudaMemcpy(out, sc->waux, sizeof(sc->waux), cudaMemcpyDeviceToHost) == cudaSuccess;
+}
+bool dsa_sel_wdump(unsigned long long* out, int n) {   // A753: the coalesced final block's winner table
+    int dev = 0;
+    cudaGetDevice(&dev);
+    SelScratch* sc = sel_scratch(dev);
+    if (sc == nullptr || out == nullptr || n < 1 || n > 512) return false;
+    return cudaMemcpy(out, sc->wdump, (size_t) n * 8, cudaMemcpyDeviceToHost) == cudaSuccess;
+}
+
 bool dsa_score_config(const char* label) {
     if (label == nullptr) {
         g_dsa2_set.store(0, std::memory_order_release);
@@ -8375,6 +9585,16 @@ bool mla_attn_config(const char* label) {
     if (!parse_mla2(label, t)) return false;
     g_mla2_bench = t;
     g_mla2_set.store(1, std::memory_order_release);
+    return true;
+}
+bool mla_comb2_config(int on) {
+    g_comb2_bench = on ? 1 : 0;
+    g_comb2_set.store(1, std::memory_order_release);
+    return true;
+}
+bool mla_vopt_hpb_config(int hpb) {
+    g_vhpb_bench = (hpb == 8 || hpb == 16 || hpb == 32 || hpb == 64) ? hpb : 16;
+    g_vhpb_set.store(1, std::memory_order_release);
     return true;
 }
 int lanes_kind(cudaStream_t s) {
@@ -8614,7 +9834,52 @@ static bool mla_split_attend(const float* q_abs, const uint16_t* lat, const int*
             mla_combine_kernel<<<n_head, 256, 0, s>>>(part, n_chunks, n_head, kv_lora, ctx);
     } else if (part != nullptr && cap >= n_chunks) {
         const dim3 grid(n_chunks, (n_head + MLA_HPB - 1) / MLA_HPB);
-        if (dot2 && dot2_ok[dev])
+        // A778 (MAYA_GLM_MLA_Q8DOT=0|1|2, default 2): the --kv int8 records straight into the LDS; the score product
+        // in FP32 on the bytes (2) or as dp4a (1).  Conditions: the shape the kernel is written for (kv_lora 512), a
+        // q8 record, and at least MLA_Q8DOT_MIN_SEL cells - below that the kernel has three chunks and twelve blocks,
+        // the occupancy that carries it never appears, and the short prompt keeps the arm it has today (measured:
+        // +0.27 % and a different text at n_sel 87, A778).  LDS 20.6 KiB instead of 32.9 KiB: three blocks a CU.
+        constexpr int MLA_Q8DOT_MIN_SEL = 512;
+        static const int q8dot_mode = []() {
+            const char* v = std::getenv("MAYA_GLM_MLA_Q8DOT");
+            if (v == nullptr) return 2;
+            return v[0] == '1' ? 1 : (v[0] == '2' ? 2 : 0);
+        }();
+        const bool q8dot = q8dot_mode != 0 && lat_q8 && kv_lora == 512 && n_sel >= MLA_Q8DOT_MIN_SEL;
+        const size_t smem_q = (size_t) MLA_CHUNK * kv_lora +
+                              (size_t) (MLA_CHUNK * (kv_lora >> 5) + MLA_HPB * MLA_CHUNK) * sizeof(float);
+        static int attr_smem_q8dot[16] = {};
+        static bool q8dot_ok[16] = {true, true, true, true, true, true, true, true,
+                                    true, true, true, true, true, true, true, true};
+        if (q8dot && q8dot_ok[dev] && attr_smem_q8dot[dev] < (int) smem_q) {
+            bool okq = cudaFuncSetAttribute(mla_split_q8dot_kernel<MLA_HPB, true>,
+                                            cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem_q) == cudaSuccess;
+            okq = cudaFuncSetAttribute(mla_split_q8dot_kernel<MLA_HPB, false>,
+                                       cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem_q) == cudaSuccess &&
+                  okq;
+            if (okq) {
+                attr_smem_q8dot[dev] = (int) smem_q;
+            } else {
+                cudaGetLastError();
+                q8dot_ok[dev] = false;
+                std::fprintf(stderr, "glm_fast mla: the q8dot split kernel cannot get %zu bytes of shared memory - "
+                                     "the FP16 arm instead\n", smem_q);
+            }
+        }
+        if (q8dot && q8dot_ok[dev]) {
+            static bool q8dot_traced[16] = {};
+            if (!q8dot_traced[dev] && std::getenv("MAYA_GLM_MLA_Q8DOT_TRACE") != nullptr) {
+                q8dot_traced[dev] = true;
+                std::fprintf(stderr, "[A778] mla_split_q8dot_kernel dev=%d mode=%d n_sel=%d kv_lora=%d q8=%d hpb=%d "
+                                     "smem=%zu\n", dev, q8dot_mode, n_sel, kv_lora, (int) lat_q8, MLA_HPB, smem_q);
+            }
+            if (q8dot_mode == 1)
+                mla_split_q8dot_kernel<MLA_HPB, true><<<grid, 256, smem_q, s>>>(q_abs, lat, cells, n_sel, n_head,
+                                                                               qk_nope, kv_lora, part, lat_q8);
+            else
+                mla_split_q8dot_kernel<MLA_HPB, false><<<grid, 256, smem_q, s>>>(q_abs, lat, cells, n_sel, n_head,
+                                                                                qk_nope, kv_lora, part, lat_q8);
+        } else if (dot2 && dot2_ok[dev])
             mla_split_dot2_kernel<<<grid, 256, smem, s>>>(q_abs, lat, cells, n_sel, n_head, qk_nope, kv_lora, part,
                                                           lat_q8);
         else if (d4 && d4_ok[dev]) {
@@ -8630,10 +9895,20 @@ static bool mla_split_attend(const float* q_abs, const uint16_t* lat, const int*
             static bool vopt_ok[16] = {true, true, true, true, true, true, true, true,
                                        true, true, true, true, true, true, true, true};
             const bool use_vopt = vopt_env && kv_lora == 512 && vopt_ok[dev];
-            if (use_vopt && attr_smem_vopt[dev] < (int) smem) {
-                if (cudaFuncSetAttribute(mla_split_vopt_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                         (int) smem) == cudaSuccess) {
-                    attr_smem_vopt[dev] = (int) smem;
+            const int vhpb = vopt_hpb_sel();
+            const size_t smem_v = (size_t) MLA_CHUNK * kv_lora * sizeof(uint16_t) +
+                                  (size_t) (vhpb > 64 ? 64 : vhpb) * MLA_CHUNK * sizeof(float);
+            if (use_vopt && attr_smem_vopt[dev] < (int) smem_v) {
+                bool okk = cudaFuncSetAttribute(mla_split_vopt_kernel<8>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                                (int) smem_v) == cudaSuccess;
+                okk = cudaFuncSetAttribute(mla_split_vopt_kernel<16>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                           (int) smem_v) == cudaSuccess && okk;
+                okk = cudaFuncSetAttribute(mla_split_vopt_kernel<32>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                           (int) smem_v) == cudaSuccess && okk;
+                okk = cudaFuncSetAttribute(mla_split_vopt_kernel<64>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                           (int) smem_v) == cudaSuccess && okk;
+                if (okk) {
+                    attr_smem_vopt[dev] = (int) smem_v;
                 } else {
                     cudaGetLastError();
                     vopt_ok[dev] = false;
@@ -8643,17 +9918,40 @@ static bool mla_split_attend(const float* q_abs, const uint16_t* lat, const int*
                 static bool vopt_traced[16] = {};
                 if (!vopt_traced[dev] && std::getenv("MAYA_GLM_MLA_VOPT_TRACE") != nullptr) {
                     vopt_traced[dev] = true;
-                    std::fprintf(stderr, "[A693] mla_split_vopt_kernel dev=%d n_sel=%d kv_lora=%d q8=%d\n",
-                                 dev, n_sel, kv_lora, (int) lat_q8);
+                    std::fprintf(stderr, "[A693] mla_split_vopt_kernel dev=%d n_sel=%d kv_lora=%d q8=%d hpb=%d\n",
+                                 dev, n_sel, kv_lora, (int) lat_q8, vhpb);
                 }
-                mla_split_vopt_kernel<<<grid, 256, smem, s>>>(q_abs, lat, cells, n_sel, n_head, qk_nope, kv_lora, part,
-                                                              lat_q8);
+                const dim3 vgrid(n_chunks, (n_head + vhpb - 1) / vhpb);
+                if (vhpb == 8)
+                    mla_split_vopt_kernel<8><<<vgrid, 256, smem_v, s>>>(q_abs, lat, cells, n_sel, n_head, qk_nope,
+                                                                        kv_lora, part, lat_q8);
+                else if (vhpb == 32)
+                    mla_split_vopt_kernel<32><<<vgrid, 256, smem_v, s>>>(q_abs, lat, cells, n_sel, n_head, qk_nope,
+                                                                         kv_lora, part, lat_q8);
+                else if (vhpb == 64)
+                    mla_split_vopt_kernel<64><<<vgrid, 256, smem_v, s>>>(q_abs, lat, cells, n_sel, n_head, qk_nope,
+                                                                         kv_lora, part, lat_q8);
+                else
+                    mla_split_vopt_kernel<16><<<vgrid, 256, smem_v, s>>>(q_abs, lat, cells, n_sel, n_head, qk_nope,
+                                                                         kv_lora, part, lat_q8);
             } else {
                 mla_split_kernel<<<grid, 256, smem, s>>>(q_abs, lat, cells, n_sel, n_head, qk_nope, kv_lora, part,
                                                          lat_q8);
             }
         }
-        mla_combine_kernel<<<n_head, 256, 0, s>>>(part, n_chunks, n_head, kv_lora, ctx);
+        // A752: the take-two merge on the same partials (bit-exact: same M, same Lsum, the same per-column
+        // accumulation order - the exp factor is only hoisted out of the column loop)
+        if (comb2_on() && n_chunks <= kMlaCombine2Max) {
+            static bool c2_notes[16] = {};
+            if (dev < 16 && !c2_notes[dev]) {   // the liveness marker, once per device
+                c2_notes[dev] = true;
+                std::fprintf(stderr, "[A752] mla_combine2_kernel dev=%d n_chunks=%d kv_lora=%d\n", dev, n_chunks,
+                             kv_lora);
+            }
+            mla_combine2_kernel<<<dim3(n_head, (kv_lora + 127) / 128), 128, 0, s>>>(part, n_chunks, n_head, kv_lora,
+                                                                                  ctx);
+        } else
+            mla_combine_kernel<<<n_head, 256, 0, s>>>(part, n_chunks, n_head, kv_lora, ctx);
     } else {
         mla_attn_kernel<<<n_head, 256, ((size_t) kv_lora + n_sel) * sizeof(float), s>>>(q_abs, lat, cells, n_sel,
                                                                                         qk_nope, kv_lora, ctx, lat_q8);
@@ -9094,7 +10392,7 @@ void launch_expert_gu(const MoeDev& d, int k, int n_embd, int n_ff, float limit,
                 j.alpha = 1.0f;
                 const int blocks = (n_embd + MV_ROWS - 1) / MV_ROWS;
                 mb.blk_end[0] = blocks;
-                varc::mv_c14<<<a430_nudge_blocks((unsigned) blocks, a430_down_on), 256, 0, s>>>(mb);
+                varc::mv_c14_launch(mb.j, mb.n, mb.skip, a430_down_on, s);   // A735: form dispatch
             } else {
                 rdna_shared_down_kernel<<<a430_nudge_blocks((n_embd + 7) / 8, a430_down_on), 256, 0, s>>>(
                     (const uint8_t*) sh_down, sh_type, (const block_q8_1*) sh_hq, n_ff_sh, n_embd, sh_out);
@@ -9144,26 +10442,13 @@ void moe_gate_up(int gu_type, const MoeDev& d_in, int k, int n_embd, int n_ff, f
         return v != nullptr && v[0] == '1';
     }();
     if (gu_split_on && gu_type == 22) {
-        // A715: das Vorzieh-Flag liegt als __device__-Wert im Binary (ein Binary, zwei Arme)
-        static const bool gu22_pf_on = [] {
-            const char* v = std::getenv("MAYA_GLM_GU22_PF");
-            return v != nullptr && v[0] == '1';
-        }();
-        static const bool gu22_pf_set = [] {
-            int f = gu22_pf_on ? 1 : 0;
-            hipMemcpyToSymbol(g_gu22_pf_d, &f, sizeof(f));
-            return true;
-        }();
         static const bool once = [] {
-            const char* pv = std::getenv("MAYA_GLM_GU22_PF");
             int dev = -1;
             if (hipGetDevice(&dev) == hipSuccess)
-                std::fprintf(stderr, "glm experts: CUDA%d IQ2_S gate/up on the SPLIT kernel (token path, A715 PF=%d)\n",
-                             dev, (pv != nullptr && pv[0] == (char) 49) ? 1 : 0);
+                std::fprintf(stderr, "glm experts: CUDA%d IQ2_S gate/up on the SPLIT kernel (token path)\n", dev);
             return true;
         }();
         (void) once;
-        (void) gu22_pf_set;
         launch_expert_gu<22, 16, false, false, true>(d, k, n_embd, n_ff, limit, xq, hq, sh_down, sh_type, sh_hq,
                                                      n_ff_sh, sh_out, s);
         launch_check("moe_gate_up split");
@@ -9843,3 +11128,4 @@ void argmax_join(const int* a, const int* b, int c0, int* out, cudaStream_t s) {
 }
 
 }  // namespace maya::kernels::glmf
+// A753 probe #error-probe

@@ -22,7 +22,7 @@ Reviewed, nothing taken (status 2026-12-07):
 Own changes ported back from posten trees (not third-party code)
 
 A412 (2026-12-12) - the TP3 prompt path, back into this tree from the posten trees
-/root/a296/tree, /root/a346/tree and /root/a380/tree. All of it is our own code, written
+our earlier local development branches. All of it is our own code, written
 in A296 (batched prompt over a tensor-parallel group), A325 (partial attention head tile)
 and A380 (the member body's lifetime). Applied as a patch series, two patches:
   0001-a325-partial-head-tile.patch

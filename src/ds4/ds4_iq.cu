@@ -1380,7 +1380,7 @@ __global__ void __launch_bounds__(kThreads) mv_kernel(const Jobs J) {
 // A424 (09.12.): the long-row instance of the token GEMV.  A408 measured this shape as a module: the down matrix
 // (k = 12288, n = 1365 a card, IQ2_S) ran 21,2 us against 26,2 us of the then-current tree, gate bit-exact.  On
 // THIS tree the delta is gone: A436's branch removal took the tree's own mv_kernel to the same place.  The A424
-// interleaved bench (SYNTH, 09.12. 06:37, gate 0/4096 0/1365 0/2731, /root/a424/work/run_a424.log) measured the
+// interleaved bench (SYNTH, 09.12. 06:37, gate 0/4096 0/1365 0/2731) measured the
 // down form at 22,76 us for the tree's mv_kernel and 22,73 us for A408's arm D; this instance compiles to the
 // same instruction stream as arm D (782 instructions, 59 VGPR, 1 barrier, 20 ds_read, 0 scratch, 0 s_waitcnt
 // difference), so it is the same time.  The 26,9 us arm in that run was the verbatim pre-A436 copy, not the

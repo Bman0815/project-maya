@@ -34,6 +34,7 @@
 #include <cstring>
 #include <deque>
 #include <iterator>
+#include <map>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -1459,6 +1460,158 @@ void Glm5Model::win_kda_rows(int il, int t, float** proj, float** fa, float** ga
 // window's tokens never write a slot a late token of this one still reads.
 // Calls: win_pipe_begin(first token), win_pipe_push(each further token), win_pipe_pick(t) as each is needed, then
 // win_pipe_settle (before window_commit) or win_pipe_end (every pick, the devices drained).
+// A643 diagnostic (default off): MAYA_GLM_PART_TIME=1.  The pipelined window's tick is max(part 0, part 1, part 2),
+// not the sum over the layers - so this prints, per part, the GPU span each token's share took on that part's own
+// stream: from the moment the part's input was there (its stream's wait on the previous part satisfied) to its hop
+// event (the last part: its pick event).  The two events are only RECORDED in the enqueue path; they are read out
+// once the window's picks are in hand (win_pipe_settle), so no stream sync is added and the pipeline is untouched.
+// 1 = a cumulative table per window, 2 = also one line per token.
+namespace {
+struct PartTime {
+    static constexpr int RING = 512;
+    cudaEvent_t ev[RING][2] = {};
+    long long at[RING] = {};      // the token position the row belongs to (0 = free)
+    bool end_ok[RING] = {};
+    unsigned long long seq = 0;
+    int dev = -1;
+    std::map<long long, double> rows;   // position -> ms
+};
+PartTime g_part_time[8];   // one per part index of the split chain
+std::mutex g_part_time_mu;
+std::map<long long, char> g_part_time_shown;
+
+int part_time_level() {
+    static const int lv = [] {
+        const char* v = std::getenv("MAYA_GLM_PART_TIME");
+        return v != nullptr ? std::atoi(v) : 0;
+    }();
+    return lv;
+}
+
+// one token's share of one part begins: reuse the ring slot, reading out its RING-tokens-old row first
+int part_time_start(PartTime& P, long long at, cudaStream_t cs) {
+    const unsigned long long id = P.seq + 1;
+    P.seq = id;
+    const int r = (int) (id % (unsigned long long) PartTime::RING);
+    if (P.ev[r][0] == nullptr) {
+        cudaEventCreate(&P.ev[r][0]);
+        cudaEventCreate(&P.ev[r][1]);
+    } else if (P.at[r] != 0) {
+        // (the row is RING tokens old and on this very stream: its events have long completed)
+        if (P.end_ok[r]) {
+            float ms = 0.0f;
+            if (cudaEventElapsedTime(&ms, P.ev[r][0], P.ev[r][1]) == cudaSuccess) {
+                std::lock_guard<std::mutex> lk(g_part_time_mu);
+                P.rows[P.at[r]] = (double) ms;
+            } else {
+                cudaGetLastError();
+            }
+        }
+        P.at[r] = 0;
+    }
+    P.at[r] = at;
+    P.end_ok[r] = false;
+    cudaEventRecord(P.ev[r][0], cs);
+    return r;
+}
+
+void part_time_stop(PartTime& P, int r, cudaStream_t cs) {
+    cudaEventRecord(P.ev[r][1], cs);
+    P.end_ok[r] = true;
+}
+
+// the window's picks are in hand: every row's two events have completed - tally what is left
+void part_time_harvest(PartTime& P) {
+    for (int r = 0; r < PartTime::RING; ++r) {
+        if (P.at[r] == 0) continue;
+        if (P.end_ok[r]) {
+            float ms = 0.0f;
+            if (cudaEventElapsedTime(&ms, P.ev[r][0], P.ev[r][1]) == cudaSuccess) {
+                std::lock_guard<std::mutex> lk(g_part_time_mu);
+                P.rows[P.at[r]] = (double) ms;
+            } else {
+                cudaGetLastError();
+            }
+        }
+        P.at[r] = 0;
+        P.end_ok[r] = false;
+    }
+}
+
+void part_time_stats(const std::vector<double>& v, double& mean, double& mn, double& mx) {
+    mean = mn = mx = 0.0;
+    if (v.empty()) return;
+    mn = mx = v[0];
+    double s = 0.0;
+    for (double x : v) {
+        s += x;
+        mn = std::min(mn, x);
+        mx = std::max(mx, x);
+    }
+    mean = s / (double) v.size();
+}
+
+// the table: per part its span over the tokens seen so far, and the pipeline's own quantity max(part) per token
+void part_time_report(const char* tag, int n_parts) {
+    std::lock_guard<std::mutex> lk(g_part_time_mu);
+    std::vector<std::pair<long long, double>> maxs, avg;
+    for (const auto& kv : g_part_time[0].rows) {
+        double mx = 0.0, sum = 0.0;
+        bool all = true;
+        for (int k = 0; k < n_parts; ++k) {
+            const auto it = g_part_time[k].rows.find(kv.first);
+            if (it == g_part_time[k].rows.end()) {
+                all = false;
+                break;
+            }
+            mx = std::max(mx, it->second);
+            sum += it->second;
+        }
+        if (!all) continue;
+        maxs.emplace_back(kv.first, mx);
+        avg.emplace_back(kv.first, sum / (double) n_parts);
+    }
+    if (maxs.empty()) return;
+    std::string line;
+    char b[192];
+    std::fprintf(stderr, "glm part time [%s] tokens=%zu", tag, maxs.size());
+    for (int k = 0; k < n_parts; ++k) {
+        std::vector<double> v;
+        for (const auto& kv : g_part_time[k].rows) v.push_back(kv.second);
+        double mean = 0.0, mn = 0.0, mx = 0.0;
+        part_time_stats(v, mean, mn, mx);
+        std::snprintf(b, sizeof b, " | p%d(dev%d) %.3f min %.3f max %.3f", k, g_part_time[k].dev, mean, mn, mx);
+        line += b;
+    }
+    {
+        std::vector<double> vm, va;
+        for (const auto& x : maxs) vm.push_back(x.second);
+        for (const auto& x : avg) va.push_back(x.second);
+        double mm = 0.0, mn = 0.0, mx = 0.0, am = 0.0, an = 0.0, ax = 0.0;
+        part_time_stats(vm, mm, mn, mx);
+        part_time_stats(va, am, an, ax);
+        std::snprintf(b, sizeof b, " || max(part) %.3f | mean %.3f | imbalance %.3f ms (%.1f %%)", mm, am,
+                      mm - am, am > 0.0 ? 100.0 * (mm - am) / am : 0.0);
+        line += b;
+    }
+    std::fprintf(stderr, "%s\n", line.c_str());
+    if (part_time_level() >= 2) {
+        for (size_t i = 0; i < maxs.size(); ++i) {
+            if (g_part_time_shown.count(maxs[i].first)) continue;
+            g_part_time_shown[maxs[i].first] = 1;
+            std::string row;
+            for (int k = 0; k < n_parts; ++k) {
+                std::snprintf(b, sizeof b, " p%d %.3f", k, g_part_time[k].rows[maxs[i].first]);
+                row += b;
+            }
+            std::fprintf(stderr, "glm part tok pos=%lld%s | max %.3f | mean %.3f\n", maxs[i].first, row.c_str(),
+                         maxs[i].second, avg[i].second);
+        }
+    }
+}
+
+}   // namespace
+
 // window_pipe's crew: a thread a part, each running its part's share of the window's tokens in order (win_pipe_part)
 // - the next part's thread waits until this one has RECORDED token t's hop event (`done`), then has its stream wait
 // on it (each token its own event: the threads run out of turn)
@@ -1544,10 +1697,18 @@ bool Glm5Model::win_pipe_part(int k, int t, std::string& err) {
         return p2p_slot_buf[src_dev];
     };
     cudaSetDevice(m->dev_);
+    const bool pt_on = part_time_level() > 0;
+    int pt_row = -1;
+    PartTime* pt_P = nullptr;
     if (prev == nullptr) {
         cudaMemcpyAsync(W.emb + (size_t) sl * E, W.emb_h + (size_t) sl * E, (size_t) E * sizeof(float),
                         cudaMemcpyHostToDevice, F->cs);
         gf::embed_streams(W.emb + (size_t) sl * E, m->state_, E, F->cs);
+        if (pt_on) {
+            pt_P = &g_part_time[k & 7];
+            pt_P->dev = m->dev_;
+            pt_row = part_time_start(*pt_P, (long long) p, F->cs);
+        }
     } else {
         cudaStreamWaitEvent(F->cs, prev->fast_->win.ev_tok[sl], 0);
         if (float* pbuf = get_p2p_buf(prev->dev_, m->dev_)) {
@@ -1555,6 +1716,12 @@ bool Glm5Model::win_pipe_part(int k, int t, std::string& err) {
         } else {
             cudaMemcpyAsync(m->state_, prev->fast_->win.hop_h + (size_t) sl * hcE, hcE * sizeof(float),
                             cudaMemcpyHostToDevice, F->cs);
+        }
+        // (A643: the span starts once the previous part's event has fired - the wait's idle time is not the part's)
+        if (pt_on) {
+            pt_P = &g_part_time[k & 7];
+            pt_P->dev = m->dev_;
+            pt_row = part_time_start(*pt_P, (long long) p, F->cs);
         }
     }
     W.pipe_t = t;
@@ -1574,6 +1741,7 @@ bool Glm5Model::win_pipe_part(int k, int t, std::string& err) {
             cudaMemcpyAsync(W.hop_h + (size_t) sl * hcE, m->state_, hcE * sizeof(float), cudaMemcpyDeviceToHost, F->cs);
         }
         cudaEventRecord(W.ev_tok[sl], F->cs);
+        if (pt_on) part_time_stop(*pt_P, pt_row, F->cs);
         return true;
     }
     // the last part: this token's pick now - its head row, the output GEMV, the argmax (or row t's draw at the
@@ -1605,6 +1773,7 @@ bool Glm5Model::win_pipe_part(int k, int t, std::string& err) {
     gf::set_skip(nullptr);
     cudaMemcpyAsync(W.tok_h + sl, W.tok + sl, sizeof(int), cudaMemcpyDeviceToHost, F->cs);
     cudaEventRecord(W.ev_pick[sl], F->cs);
+    if (pt_on) part_time_stop(*pt_P, pt_row, F->cs);
     return true;
 }
 
@@ -1921,6 +2090,17 @@ bool Glm5Model::win_pipe_settle(std::string& err) {
         err = crew_->err.empty() ? "glm window: a part's enqueue failed" : crew_->err;
         return false;
     }
+    if (part_time_level() > 0) {
+        // A643: every token of this window is picked, so every part's row events have completed - read them out here,
+        // where the pipeline is already idle for the picks (no sync added)
+        int k = 0;
+        for (Glm5Model* m = this; m != nullptr; m = m->split_next_.get(), ++k) {
+            cudaSetDevice(m->dev_);
+            part_time_harvest(g_part_time[k & 7]);
+        }
+        cudaSetDevice(dev_);
+        part_time_report("settle", k);
+    }
     return true;
 }
 
@@ -1940,11 +2120,14 @@ void Glm5Model::win_pipe_cancel_from(int t) {
 
 void Glm5Model::win_pipe_drain() {
     win_commit_wait();
-    for (Glm5Model* m = this; m != nullptr; m = m->split_next_.get()) {
+    int pt_k = 0;
+    for (Glm5Model* m = this; m != nullptr; m = m->split_next_.get(), ++pt_k) {
         cudaSetDevice(m->dev_);
         if (m->fast_ != nullptr) cudaStreamSynchronize(m->fast_->cs);
+        if (part_time_level() > 0) part_time_harvest(g_part_time[pt_k & 7]);
     }
     cudaSetDevice(dev_);
+    if (part_time_level() > 0) part_time_report("drain", pt_k);
 }
 
 // the pick after window token t (its row through the last part), waiting for it
@@ -1983,6 +2166,15 @@ bool Glm5Model::win_pipe_end(int32_t* out, std::string& err) {
     for (Glm5Model* m = this; m != nullptr; m = m->split_next_.get()) {
         cudaSetDevice(m->dev_);
         cudaStreamSynchronize(m->fast_->cs);
+    }
+    if (part_time_level() > 0) {   // A643: drained - every row's events have completed
+        int k = 0;
+        for (Glm5Model* m = this; m != nullptr; m = m->split_next_.get(), ++k) {
+            cudaSetDevice(m->dev_);
+            part_time_harvest(g_part_time[k & 7]);
+        }
+        cudaSetDevice(dev_);
+        part_time_report("end", k);
     }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
